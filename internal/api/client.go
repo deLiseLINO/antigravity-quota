@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -15,6 +16,20 @@ const (
 	apiURL          = "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"
 	quotaSummaryURL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
 )
+
+func apiURLFromEnv() string {
+	if value := strings.TrimSpace(os.Getenv("AGQ_API_URL")); value != "" {
+		return value
+	}
+	return apiURL
+}
+
+func quotaSummaryURLFromEnv() string {
+	if value := strings.TrimSpace(os.Getenv("AGQ_QUOTA_SUMMARY_URL")); value != "" {
+		return value
+	}
+	return quotaSummaryURL
+}
 
 type QuotaInfo struct {
 	RemainingFraction float64 `json:"remainingFraction"`
@@ -39,6 +54,44 @@ type AllModelsData struct {
 	All    []ModelQuota
 	Claude ModelQuota
 	Gemini ModelQuota
+}
+
+// AccountQuota is the combined quota result for one account:
+// quota summary groups plus per-model data.
+type AccountQuota struct {
+	Summary QuotaSummaryData
+	Models  AllModelsData
+}
+
+// HTTPError is returned when the Antigravity API responds with a non-200 status.
+type HTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	body := strings.TrimSpace(e.Body)
+	if body == "" {
+		return fmt.Sprintf("request failed with status %d", e.StatusCode)
+	}
+	return fmt.Sprintf("request failed with status %d: %s", e.StatusCode, body)
+}
+
+// IsUnauthorized reports whether err is an HTTP 401/403 from the API.
+func IsUnauthorized(err error) bool {
+	httpErr, ok := err.(*HTTPError)
+	if !ok {
+		return false
+	}
+	return httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden
+}
+
+func newHTTPError(statusCode int, body []byte) *HTTPError {
+	bodyText := strings.TrimSpace(string(body))
+	if len(bodyText) > 500 {
+		bodyText = bodyText[:500]
+	}
+	return &HTTPError{StatusCode: statusCode, Body: bodyText}
 }
 
 // QuotaSummaryData is the parsed response of the retrieveUserQuotaSummary endpoint.
@@ -69,7 +122,7 @@ type QuotaBucket struct {
 func CallAPI(token string) (AllModelsData, error) {
 	reqBody := bytes.NewBufferString("{}")
 
-	req, err := http.NewRequest("POST", apiURL, reqBody)
+	req, err := http.NewRequest("POST", apiURLFromEnv(), reqBody)
 	if err != nil {
 		return AllModelsData{}, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -87,7 +140,7 @@ func CallAPI(token string) (AllModelsData, error) {
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return AllModelsData{}, fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(body))
+		return AllModelsData{}, newHTTPError(resp.StatusCode, body)
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -158,7 +211,7 @@ type quotaSummaryResponse struct {
 func CallQuotaSummary(token string) (QuotaSummaryData, error) {
 	reqBody := bytes.NewBufferString(`{"project": ""}`)
 
-	req, err := http.NewRequest("POST", quotaSummaryURL, reqBody)
+	req, err := http.NewRequest("POST", quotaSummaryURLFromEnv(), reqBody)
 	if err != nil {
 		return QuotaSummaryData{}, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -176,7 +229,7 @@ func CallQuotaSummary(token string) (QuotaSummaryData, error) {
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return QuotaSummaryData{}, fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(body))
+		return QuotaSummaryData{}, newHTTPError(resp.StatusCode, body)
 	}
 
 	body, err := io.ReadAll(resp.Body)

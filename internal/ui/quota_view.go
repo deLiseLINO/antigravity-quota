@@ -85,6 +85,54 @@ func sameDay(a, b time.Time) bool {
 	return ay == by && am == bm && ad == bd
 }
 
+// compactPrimaryBucket picks the bucket shown in compact rows:
+// the weekly bucket when present, otherwise the first enabled bucket.
+func compactPrimaryBucket(data api.AccountQuota) (api.QuotaBucket, bool) {
+	var fallback *api.QuotaBucket
+	for gi := range data.Summary.Groups {
+		for bi := range data.Summary.Groups[gi].Buckets {
+			bucket := &data.Summary.Groups[gi].Buckets[bi]
+			if bucket.Disabled {
+				continue
+			}
+			if isWeeklyBucket(*bucket) {
+				return *bucket, true
+			}
+			if fallback == nil {
+				fallback = bucket
+			}
+		}
+	}
+	if fallback == nil {
+		return api.QuotaBucket{}, false
+	}
+	return *fallback, true
+}
+
+func compactPrimaryRatio(data api.AccountQuota) (float64, bool) {
+	bucket, ok := compactPrimaryBucket(data)
+	if !ok {
+		return 0, false
+	}
+	return clampRatio(bucket.RemainingFraction), true
+}
+
+func isConfirmedExhausted(data api.AccountQuota) bool {
+	bucket, ok := compactPrimaryBucket(data)
+	if !ok {
+		return false
+	}
+	return clampRatio(bucket.RemainingFraction) <= 0
+}
+
+func isConfirmedNonExhausted(data api.AccountQuota) bool {
+	bucket, ok := compactPrimaryBucket(data)
+	if !ok {
+		return false
+	}
+	return clampRatio(bucket.RemainingFraction) > 0
+}
+
 func clampRatio(ratio float64) float64 {
 	if ratio < 0 {
 		return 0
@@ -126,7 +174,7 @@ func renderSmoothBar(width int, ratio float64, startHex string, endHex string) s
 
 	var b strings.Builder
 	if fullCells > 0 {
-		for i := range fullCells {
+		for i := 0; i < fullCells; i++ {
 			cellStyle := gradientCellStyle(startHex, endHex, i, width)
 			b.WriteString(cellStyle.Render("█"))
 		}
@@ -144,6 +192,13 @@ func renderSmoothBar(width int, ratio float64, startHex string, endHex string) s
 	}
 
 	return b.String()
+}
+
+func (m Model) defaultBarWidth() int {
+	if m.defaultProgress.Width > 0 {
+		return m.defaultProgress.Width
+	}
+	return 40
 }
 
 func barGradientForBucket(b api.QuotaBucket) (string, string) {

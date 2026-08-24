@@ -9,11 +9,11 @@ import (
 )
 
 func (m Model) renderAccountTabs() string {
-	tokens := m.Tokens
-	activeIndex := m.ActiveTokenIdx
+	accounts := m.Accounts
+	activeIndex := m.ActiveAccountIx
 	width := m.Width
 
-	if len(tokens) == 0 {
+	if len(accounts) == 0 {
 		return ""
 	}
 
@@ -27,9 +27,9 @@ func (m Model) renderAccountTabs() string {
 
 	baseLabelLimit := m.tabLabelLimit()
 	for maxVisible >= 1 {
-		start, end := tabVisibleRange(len(tokens), activeIndex, maxVisible)
+		start, end := tabVisibleRange(len(accounts), activeIndex, maxVisible)
 		for labelLimit := baseLabelLimit; labelLimit >= 6; labelLimit-- {
-			tabs := m.renderTabsRange(tokens, start, end, activeIndex, labelLimit)
+			tabs := m.renderTabsRange(accounts, start, end, activeIndex, labelLimit)
 			rendered := strings.Join(tabs, " • ")
 			if m.tabsFitsWidth(rendered) || (maxVisible == 1 && labelLimit == 6) {
 				return rendered
@@ -61,15 +61,15 @@ func tabVisibleRange(total, activeIndex, maxVisible int) (start, end int) {
 	return start, end
 }
 
-func (m Model) renderTabsRange(tokens []*config.TokenFile, start, end, activeIndex, labelLimit int) []string {
+func (m Model) renderTabsRange(accounts []*config.TokenFile, start, end, activeIndex, labelLimit int) []string {
 	tabs := make([]string, 0, (end-start)+2)
 	if start > 0 {
 		tabs = append(tabs, TabInactiveStyle.Render("..."))
 	}
 
 	for i := start; i < end; i++ {
-		token := tokens[i]
-		label := token.Email
+		account := accounts[i]
+		label := account.Email
 		if label == "" {
 			label = "Unknown"
 		}
@@ -81,7 +81,7 @@ func (m Model) renderTabsRange(tokens []*config.TokenFile, start, end, activeInd
 		tabs = append(tabs, labelText)
 	}
 
-	if end < len(tokens) {
+	if end < len(accounts) {
 		tabs = append(tabs, TabInactiveStyle.Render("..."))
 	}
 
@@ -143,11 +143,4 @@ func truncateLabelFromLeft(value string, limit int) string {
 		return "…"
 	}
 	return "…" + string(runes[len(runes)-(limit-1):])
-}
-
-func truncateLabelStrict(value string, limit int) string {
-	if limit <= 0 {
-		return ""
-	}
-	return truncateLabel(value, limit)
 }

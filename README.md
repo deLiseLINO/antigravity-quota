@@ -7,8 +7,11 @@ A TUI for monitoring Antigravity account quotas written in Go using [Bubble Tea]
 ## Features
 
 - Multiple Antigravity accounts simultaneously
-- Two display modes: grouped by models or flat list
-- OAuth authentication via browser
+- Two view modes: compact for many accounts, tabs for focused viewing
+- Grouped quota view (quota-summary buckets) and flat all-models list
+- OAuth authentication via browser, including in-TUI add-account flow
+- Configurable auto-refresh: the active account refreshes on a short interval, the rest on a longer background interval
+- Update checker with in-TUI upgrade prompt (`brew` / `go install`)
 
 ## Installation
 
@@ -36,9 +39,21 @@ On first launch press `n` to add an account — browser will open for Google OAu
 
 ## Controls
 
-- `n` — add new account
-- `←` / `→` (or `h` / `l`) — switch between accounts
-- `r` — refresh data
-- `tab` (or `m`) — toggle display mode
-- `x` — delete current account
-- `q` (or `Esc`) — quit
+- `↑` `↓` `←` `→` — both work for navigation; the UI highlights `↑/↓` in compact view and `←/→` in tabs view
+- `Enter` — open actions menu for account and app-level actions
+- `r` — refresh active account
+- `R` — refresh all accounts
+- `v` / `c` — switch view mode (also available via actions menu)
+- `tab` / `m` — toggle Groups / All models in tabs view
+- `s` — open settings (auto-refresh intervals, update check)
+- `?` — open grouped keyboard help
+- `q` / `Ctrl+C` — quit
+
+Additional shortcuts:
+
+- `h` `j` `k` `l` — Vim-style navigation
+- `i` — toggle additional info
+- `n` — add account (OAuth)
+- `x` — delete active account
+- `u` — open update prompt when an update is available
+- `Esc` — close modal/info/error/notice (or quit if nothing is open)

@@ -3,15 +3,18 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/deLiseLINO/antigravity-quota/internal/config"
@@ -26,16 +29,182 @@ const (
 	antigravityClientSecret = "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"
 )
 
+var ErrLoginCancelled = errors.New("login cancelled")
+
+type LoginStatus struct {
+	AuthURL           string
+	BrowserOpenFailed bool
+}
+
+type loginSession struct {
+	authURL           string
+	browserOpenFailed bool
+	listener          net.Listener
+	server            *http.Server
+	done              chan struct{}
+	result            *config.TokenFile
+	err               error
+	finishOnce        sync.Once
+}
+
+var (
+	loginMu     sync.Mutex
+	activeLogin *loginSession
+)
+
+// LoginFlow runs the full OAuth flow synchronously and returns the saved token.
 func LoginFlow() (*config.TokenFile, error) {
+	if _, err := StartLogin(); err != nil {
+		return nil, err
+	}
+
+	for {
+		token, done, err := PollLogin()
+		if done {
+			return token, err
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// StartLogin begins the OAuth flow: it binds a local callback server,
+// builds the authorization URL, and tries to open it in the browser.
+func StartLogin() (LoginStatus, error) {
+	loginMu.Lock()
+	if activeLogin != nil && activeLogin.isDone() {
+		activeLogin = nil
+	}
+	if activeLogin != nil {
+		status := LoginStatus{
+			AuthURL:           activeLogin.authURL,
+			BrowserOpenFailed: activeLogin.browserOpenFailed,
+		}
+		loginMu.Unlock()
+		return status, nil
+	}
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, fmt.Errorf("failed to start local server: %w", err)
+		loginMu.Unlock()
+		return LoginStatus{}, fmt.Errorf("failed to start local server: %w", err)
 	}
-	defer listener.Close()
 
 	port := listener.Addr().(*net.TCPAddr).Port
 	redirectURI := fmt.Sprintf("http://127.0.0.1:%d", port)
+	authURL := buildAuthURL(redirectURI)
 
+	session := &loginSession{
+		authURL:  authURL,
+		listener: listener,
+		done:     make(chan struct{}),
+	}
+
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			code := r.URL.Query().Get("code")
+			if code == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				w.Write([]byte("Authentication failed! No code received."))
+				session.finish(nil, fmt.Errorf("no code received"))
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("Authentication successful! You can close this window now."))
+			go func() {
+				token, err := exchangeCodeForToken(code, redirectURI)
+				session.finish(token, err)
+			}()
+		}),
+	}
+	session.server = server
+	activeLogin = session
+	loginMu.Unlock()
+
+	go func() {
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+			session.finish(nil, err)
+		}
+	}()
+
+	if err := openBrowser(session.authURL); err != nil {
+		session.browserOpenFailed = true
+		fmt.Fprintf(os.Stderr, "failed to open browser automatically: %v\n", err)
+		fmt.Fprintf(os.Stderr, "open this URL manually to continue login:\n%s\n", session.authURL)
+	}
+
+	go func() {
+		select {
+		case <-time.After(5 * time.Minute):
+			session.finish(nil, fmt.Errorf("authentication timed out; open %s", session.authURL))
+		case <-session.done:
+		}
+	}()
+
+	return LoginStatus{
+		AuthURL:           session.authURL,
+		BrowserOpenFailed: session.browserOpenFailed,
+	}, nil
+}
+
+// PollLogin reports whether the active login session finished.
+func PollLogin() (*config.TokenFile, bool, error) {
+	loginMu.Lock()
+	session := activeLogin
+	if session == nil {
+		loginMu.Unlock()
+		return nil, true, ErrLoginCancelled
+	}
+	if !session.isDone() {
+		loginMu.Unlock()
+		return nil, false, nil
+	}
+	activeLogin = nil
+	loginMu.Unlock()
+	return session.result, true, session.err
+}
+
+// CancelLogin aborts the active login session, if any.
+func CancelLogin() error {
+	loginMu.Lock()
+	session := activeLogin
+	activeLogin = nil
+	loginMu.Unlock()
+	if session == nil {
+		return nil
+	}
+	session.finish(nil, ErrLoginCancelled)
+	return nil
+}
+
+func (s *loginSession) isDone() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *loginSession) finish(token *config.TokenFile, err error) {
+	s.finishOnce.Do(func() {
+		s.result = token
+		s.err = err
+		if s.server != nil {
+			shutdownServer(s.server)
+		}
+		if s.listener != nil {
+			_ = s.listener.Close()
+		}
+		close(s.done)
+	})
+}
+
+func buildAuthURL(redirectURI string) string {
 	params := url.Values{}
 	params.Set("client_id", antigravityClientID)
 	params.Set("redirect_uri", redirectURI)
@@ -51,49 +220,7 @@ func LoginFlow() (*config.TokenFile, error) {
 		"openid",
 	}, " "))
 
-	authURL := googleAuthURL + "?" + params.Encode()
-
-	openBrowser(authURL)
-
-	codeCh := make(chan string)
-	errCh := make(chan error)
-
-	server := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/" {
-				return
-			}
-			code := r.URL.Query().Get("code")
-			if code != "" {
-				w.Write([]byte("Authentication successful! You can close this window now."))
-				codeCh <- code
-			} else {
-				w.Write([]byte("Authentication failed! No code received."))
-				errCh <- fmt.Errorf("no code received")
-			}
-		}),
-	}
-
-	go func() {
-		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			errCh <- err
-		}
-	}()
-
-	var code string
-	select {
-	case code = <-codeCh:
-	case err := <-errCh:
-		return nil, err
-	case <-time.After(5 * time.Minute):
-		return nil, fmt.Errorf("authentication timed out")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	server.Shutdown(ctx)
-
-	return exchangeCodeForToken(code, redirectURI)
+	return googleAuthURL + "?" + params.Encode()
 }
 
 func exchangeCodeForToken(code, redirectURI string) (*config.TokenFile, error) {
@@ -153,6 +280,7 @@ func exchangeCodeForToken(code, redirectURI string) (*config.TokenFile, error) {
 	}
 
 	tokenFile.FilePath = filepath.Join(configDir, fmt.Sprintf("antigravity_token_%s.json", config.SanitizeEmail(tokenFile.Email)))
+	tokenFile.Key = tokenFile.FilePath
 	if err := config.SaveToken(tokenFile); err != nil {
 		return nil, fmt.Errorf("failed to save token: %w", err)
 	}
@@ -160,17 +288,33 @@ func exchangeCodeForToken(code, redirectURI string) (*config.TokenFile, error) {
 	return tokenFile, nil
 }
 
-func openBrowser(url string) {
-	var err error
+func shutdownServer(server *http.Server) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = server.Shutdown(ctx)
+}
+
+func openBrowser(url string) error {
+	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "linux":
-		err = exec.Command("xdg-open", url).Start()
+		cmd = exec.Command("xdg-open", url)
 	case "windows":
-		err = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
 	case "darwin":
-		err = exec.Command("open", url).Start()
+		cmd = exec.Command("open", url)
 	default:
-		err = fmt.Errorf("unsupported platform")
+		return fmt.Errorf("unsupported OS for auto-open: %s", runtime.GOOS)
 	}
-	_ = err
+
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// OpenBrowserURL opens the given URL in the default browser.
+func OpenBrowserURL(url string) error {
+	return openBrowser(url)
 }

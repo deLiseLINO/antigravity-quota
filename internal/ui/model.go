@@ -2,380 +2,559 @@ package ui
 
 import (
 	"fmt"
-	"os"
+	"strings"
 	"time"
 
+	"github.com/charmbracelet/bubbles/progress"
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/deLiseLINO/antigravity-quota/internal/api"
-	"github.com/deLiseLINO/antigravity-quota/internal/auth"
 	"github.com/deLiseLINO/antigravity-quota/internal/config"
+	"github.com/deLiseLINO/antigravity-quota/internal/update"
 )
 
 type Model struct {
-	Data             api.AllModelsData
-	Summary          api.QuotaSummaryData
-	Loading          bool
-	DeleteConfirm    bool
-	LoggingIn        bool
-	Err              error
-	Width            int
-	Height           int
-	Mode             ViewMode
-	Tokens           []*config.TokenFile
-	ActiveTokenIdx   int
-	DataCache        map[string]api.AllModelsData
-	SummaryCache     map[string]api.QuotaSummaryData
-	LoadingMap       map[string]bool
-	ErrorsMap        map[string]error
-	barWidth         int
-	HelpVisible      bool
-	Notice           string
-	noticeSeq        int
-	barAnimations    map[string]barAnimation
-	animationTicking bool
+	defaultProgress         progress.Model
+	shortProgress           progress.Model
+	Data                    api.AllModelsData
+	Summary                 api.QuotaSummaryData
+	Loading                 bool
+	Mode                    ViewMode
+	DeleteConfirm           bool
+	HelpVisible             bool
+	ActionMenuVisible       bool
+	ActionMenuCursor        int
+	SettingsVisible         bool
+	Settings                config.Settings
+	settingsCursor          int
+	settingsDraft           int
+	settingsDraftActive     bool
+	AddAccountLoginVisible  bool
+	AddAccountLoginURL      string
+	AddAccountBrowserFailed bool
+	AddAccountLoginStatus   string
+	ShowInfo                bool
+	Notice                  string
+	noticeSeq               int
+	Err                     error
+	Width                   int
+	Height                  int
+	CompactMode             bool
+	UsageData               map[string]api.AccountQuota
+	LoadingMap              map[string]bool
+	ErrorsMap               map[string]error
+	ExhaustedSticky         map[string]bool
+	lastRefresh             map[string]time.Time
+	refreshScheduled        map[string]bool
+	silentRefresh           map[string]bool
+	Accounts                []*config.TokenFile
+	ActiveAccountIx         int
+	compactBarAnimations    map[string]compactBarAnimation
+	tabWindowAnimations     map[string]tabWindowAnimation
+	animationTicking        bool
+	UpdatePromptVisible     bool
+	UpdatePromptVersion     string
+	UpdatePromptMethod      update.Method
+	UpdatePromptCursor      int
+	UpdateAvailableHint     string
+	pendingUpdateMethod     update.Method
+	hasPendingUpdateMethod  bool
 }
 
-func InitialModel(tokens []*config.TokenFile) Model {
-	return Model{
-		Loading:        true,
-		Mode:           ModeGroups,
-		Tokens:         tokens,
-		ActiveTokenIdx: 0,
-		DataCache:      make(map[string]api.AllModelsData),
-		SummaryCache:   make(map[string]api.QuotaSummaryData),
-		LoadingMap:     make(map[string]bool),
-		ErrorsMap:      make(map[string]error),
-		barWidth:       40,
-		barAnimations:  make(map[string]barAnimation),
-	}
+type StartupUpdatePrompt struct {
+	Version string
+	Method  update.Method
 }
 
-func (m Model) Init() tea.Cmd {
-	if len(m.Tokens) == 0 {
-		return nil
-	}
-	return tea.Batch(FetchData(m.Tokens[m.ActiveTokenIdx]), m.fetchNextCmd())
+func InitialModel(accounts []*config.TokenFile, initialCompactMode bool) Model {
+	return InitialModelWithStartupUpdate(
+		accounts,
+		config.UIState{CompactMode: initialCompactMode},
+		nil,
+	)
 }
 
-func (m *Model) fetchNextCmd() tea.Cmd {
-	if m.DataCache == nil {
-		m.DataCache = make(map[string]api.AllModelsData)
-	}
-	if m.SummaryCache == nil {
-		m.SummaryCache = make(map[string]api.QuotaSummaryData)
-	}
-	if m.LoadingMap == nil {
-		m.LoadingMap = make(map[string]bool)
-	}
-	if m.ErrorsMap == nil {
-		m.ErrorsMap = make(map[string]error)
-	}
+func InitialModelWithUIState(accounts []*config.TokenFile, uiState config.UIState) Model {
+	return InitialModelWithStartupUpdate(accounts, uiState, nil)
+}
 
-	const maxConcurrentLoads = 3
-	currentlyLoading := 0
-	for _, isLoading := range m.LoadingMap {
-		if isLoading {
-			currentlyLoading++
+func InitialModelWithStartupUpdate(
+	accounts []*config.TokenFile,
+	uiState config.UIState,
+	startupUpdate *StartupUpdatePrompt,
+) Model {
+	return InitialModelWithSettingsAndStartupUpdate(
+		accounts,
+		uiState,
+		config.DefaultSettings(),
+		startupUpdate,
+	)
+}
+
+func InitialModelWithSettingsAndStartupUpdate(
+	accounts []*config.TokenFile,
+	uiState config.UIState,
+	settings config.Settings,
+	startupUpdate *StartupUpdatePrompt,
+) Model {
+	defaultProgress := progress.New(
+		progress.WithDefaultGradient(),
+		progress.WithoutPercentage(),
+	)
+	shortProgress := progress.New(
+		progress.WithGradient("#4285F4", "#34A853"),
+		progress.WithoutPercentage(),
+	)
+
+	m := Model{
+		defaultProgress:      defaultProgress,
+		shortProgress:        shortProgress,
+		Loading:              len(accounts) > 0,
+		Mode:                 ModeGroups,
+		ActiveAccountIx:      0,
+		CompactMode:          uiState.CompactMode,
+		UsageData:            make(map[string]api.AccountQuota),
+		LoadingMap:           make(map[string]bool),
+		ErrorsMap:            make(map[string]error),
+		ExhaustedSticky:      make(map[string]bool),
+		lastRefresh:          make(map[string]time.Time),
+		refreshScheduled:     make(map[string]bool),
+		silentRefresh:        make(map[string]bool),
+		compactBarAnimations: make(map[string]compactBarAnimation),
+		tabWindowAnimations:  make(map[string]tabWindowAnimation),
+		UpdatePromptCursor:   0,
+		Settings:             settings,
+	}
+	m.Accounts = accounts
+	if startupUpdate != nil {
+		version := strings.TrimSpace(startupUpdate.Version)
+		if version != "" && update.SupportsAutoUpdate(startupUpdate.Method) {
+			m.UpdatePromptVersion = version
+			m.UpdatePromptMethod = startupUpdate.Method
+			m.UpdatePromptVisible = true
 		}
 	}
-	if currentlyLoading >= maxConcurrentLoads {
-		return nil
-	}
-	availableSlots := maxConcurrentLoads - currentlyLoading
 
-	cmds := make([]tea.Cmd, 0, availableSlots)
-	for i, token := range m.Tokens {
-		if token == nil || i == m.ActiveTokenIdx {
-			continue // active account is fetched separately
-		}
-		key := tokenKey(token)
+	for _, key := range uiState.ExhaustedAccountKeys {
+		key = strings.TrimSpace(key)
 		if key == "" {
 			continue
 		}
-		if m.LoadingMap[key] {
-			continue
-		}
-		if _, hasData := m.DataCache[key]; hasData {
-			continue
-		}
-		if _, hasErr := m.ErrorsMap[key]; hasErr {
-			continue
-		}
-		m.LoadingMap[key] = true
-		cmds = append(cmds, FetchData(token))
-		availableSlots--
-		if availableSlots == 0 {
-			break
-		}
+		m.ExhaustedSticky[key] = true
 	}
-	if len(cmds) == 0 {
-		return nil
+	m.pruneExhaustedSticky()
+	m.normalizeActiveAccountForView(uiState.ActiveAccountKey)
+
+	if account := m.activeAccount(); account != nil {
+		m.LoadingMap[account.Key] = true
+	}
+
+	return m
+}
+
+func (m Model) Init() tea.Cmd {
+	titleCmd := tea.SetWindowTitle("🚀 Antigravity Quota")
+	cmds := []tea.Cmd{titleCmd, autoRefreshTickCmd()}
+	if account := m.activeAccount(); account != nil {
+		cmds = append(cmds, FetchDataCmd(account), m.fetchNextCmd())
 	}
 	return tea.Batch(cmds...)
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.MouseMsg:
+		if m.AddAccountLoginVisible && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			if m.addAccountLoginURLContainsPoint(msg.X, msg.Y) {
+				return m, OpenAddAccountLoginURLCmd(m.AddAccountLoginURL)
+			}
+		}
+
 	case tea.KeyMsg:
 		rawKey := msg.String()
 		keyStr := normalizeHelpKey(rawKey, normalizeKey(rawKey))
 
+		if m.UpdatePromptVisible {
+			return m.handleUpdatePrompt(msg, keyStr)
+		}
+		if m.SettingsVisible {
+			return m.handleSettingsOverlay(keyStr)
+		}
 		if m.HelpVisible {
-			switch keyStr {
-			case "q", "ctrl+c":
-				return m, tea.Quit
-			case "esc", "help":
-				m.HelpVisible = false
-				return m, nil
-			}
-			return m, nil
+			return m.handleHelpOverlay(keyStr)
 		}
-
+		if m.AddAccountLoginVisible {
+			return m.handleAddAccountLogin(keyStr)
+		}
+		if m.ActionMenuVisible {
+			return m.handleActionMenu(keyStr)
+		}
 		if m.DeleteConfirm {
-			switch keyStr {
-			case "q", "ctrl+c":
-				return m, tea.Quit
-			case "esc":
-				m.DeleteConfirm = false
-				return m, nil
-			case "x", "delete":
-				return m.deleteActiveAccount()
-			}
-			return m, nil
-		}
-
-		if m.Err != nil {
-			switch keyStr {
-			case "q", "ctrl+c":
-				return m, tea.Quit
-			case "enter", "esc":
-				m.Err = nil
-				return m, nil
-			}
-			return m, nil
+			return m.handleDeleteConfirm(keyStr)
 		}
 
 		switch keyStr {
-		case "x", "delete":
-			if len(m.Tokens) > 0 {
-				m.DeleteConfirm = true
+		case "u":
+			if !m.openUpdatePrompt() {
 				return m, nil
 			}
 			return m, nil
+
+		case "help":
+			m.openHelpOverlay()
+			return m, nil
+
+		case "s":
+			m.openSettingsOverlay()
+			return m, nil
+
+		case "enter":
+			if m.Err != nil {
+				m.Err = nil
+				return m, nil
+			}
+			if m.activeAccount() == nil {
+				return m, nil
+			}
+			m.openActionMenu()
+			return m, nil
+
+		case "x", "delete":
+			return m.beginDeleteFlow()
+
 		case "esc":
+			if m.ShowInfo {
+				m.ShowInfo = false
+				return m, nil
+			}
+			if m.Err != nil {
+				m.Err = nil
+				return m, nil
+			}
 			if m.Notice != "" {
 				m.Notice = ""
 				return m, nil
 			}
 			return m, tea.Quit
+
 		case "q", "ctrl+c":
 			return m, tea.Quit
+
 		case "r":
-			if len(m.Tokens) == 0 {
+			return m.beginRefreshActive()
+
+		case "R":
+			return m.beginRefreshAll()
+
+		case "i":
+			m.resetHelpState()
+			m.resetActionMenuState()
+			m.ShowInfo = !m.ShowInfo
+			m.resetDeleteState()
+			m.Notice = ""
+			return m, nil
+
+		case "v", "c":
+			return m.toggleViewMode()
+
+		case "tab", "m":
+			if m.CompactMode {
 				return m, nil
 			}
-			key := tokenKey(m.Tokens[m.ActiveTokenIdx])
-			if _, ok := m.DataCache[key]; !ok {
-				m.Loading = true
-			}
-			m.Err = nil
-			return m, FetchData(m.Tokens[m.ActiveTokenIdx])
-		case "n":
-			if !m.LoggingIn {
-				m.LoggingIn = true
-				return m, LoginCmd
-			}
-			return m, nil
-		case "tab", "m":
 			if m.Mode == ModeGroups {
 				m.Mode = ModeAll
 			} else {
 				m.Mode = ModeGroups
 			}
 			return m, nil
-		case "help":
-			m.HelpVisible = true
-			return m, nil
-		case "right", "l":
-			if len(m.Tokens) > 1 {
-				m.ActiveTokenIdx = (m.ActiveTokenIdx + 1) % len(m.Tokens)
-				return m.switchToActive()
+
+		case "n":
+			return m.beginAddAccount()
+
+		case "right", "l", "down", "j":
+			if len(m.Accounts) > 1 {
+				if m.CompactMode {
+					m.moveActiveAccountCompact(1)
+				} else {
+					m.ActiveAccountIx = (m.ActiveAccountIx + 1) % len(m.Accounts)
+				}
+				m.syncActiveAccount()
+				return m, tea.Batch(m.fetchNextCmd(), m.ensureAnimationTickCmd(), SaveUIStateSnapshotCmd(m.uiStateSnapshot()))
 			}
-		case "left", "h":
-			if len(m.Tokens) > 1 {
-				m.ActiveTokenIdx = (m.ActiveTokenIdx - 1 + len(m.Tokens)) % len(m.Tokens)
-				return m.switchToActive()
+
+		case "left", "h", "up", "k":
+			if len(m.Accounts) > 1 {
+				if m.CompactMode {
+					m.moveActiveAccountCompact(-1)
+				} else {
+					m.ActiveAccountIx = (m.ActiveAccountIx - 1 + len(m.Accounts)) % len(m.Accounts)
+				}
+				m.syncActiveAccount()
+				return m, tea.Batch(m.fetchNextCmd(), m.ensureAnimationTickCmd(), SaveUIStateSnapshotCmd(m.uiStateSnapshot()))
 			}
 		}
 
 	case tea.WindowSizeMsg:
 		m.Width = msg.Width
 		m.Height = msg.Height
-		barWidth := msg.Width - 65
+
+		barWidth := msg.Width - 72
 		if barWidth < 20 {
 			barWidth = 20
 		}
 		if barWidth > 50 {
 			barWidth = 50
 		}
-		m.barWidth = barWidth
+		m.defaultProgress.Width = barWidth
+		m.shortProgress.Width = barWidth
 
-	case NewTokenMsg:
-		m.LoggingIn = false
-		if msg.Token != nil {
-			m.Tokens = append(m.Tokens, msg.Token)
-			m.ActiveTokenIdx = len(m.Tokens) - 1
-			m.Loading = true
-			m.noticeSeq++
-			m.Notice = "Account added"
-			return m, tea.Batch(FetchData(m.Tokens[m.ActiveTokenIdx]), scheduleNoticeClearCmd(m.noticeSeq))
+	case AccountsMsg:
+		m.Accounts = msg.Accounts
+		m.ActiveAccountIx = 0
+		m.Data = api.AllModelsData{}
+		m.Summary = api.QuotaSummaryData{}
+		m.pruneCompactBarAnimations()
+		m.pruneAutoRefreshTimers()
+		stickyPruned := m.pruneExhaustedSticky()
+		m.clearTabWindowAnimations()
+		m.resetDeleteState()
+
+		if len(m.Accounts) == 0 {
+			m.Loading = false
+			m.Err = fmt.Errorf("no accounts found; press n to add account")
+			m.Notice = ""
+			if stickyPruned {
+				return m, SaveUIStateSnapshotCmd(m.uiStateSnapshot())
+			}
+			return m, nil
 		}
-		return m, nil
+
+		m.normalizeActiveAccountForView(msg.ActiveKey)
+
+		m.Loading = true
+		m.Err = nil
+		m.Notice = msg.Notice
+
+		if m.LoadingMap == nil {
+			m.LoadingMap = make(map[string]bool)
+		}
+
+		var fetchCmd tea.Cmd
+		if m.activeAccount() != nil {
+			m.LoadingMap[m.activeAccountKey()] = true
+			fetchCmd = FetchDataCmd(m.activeAccount())
+		}
+
+		cmds := []tea.Cmd{fetchCmd, m.fetchNextCmd()}
+		if stickyPruned {
+			cmds = append(cmds, SaveUIStateSnapshotCmd(m.uiStateSnapshot()))
+		}
+		if msg.Notice != "" {
+			m.noticeSeq++
+			cmds = append(cmds, scheduleNoticeClearCmd(m.noticeSeq))
+		}
+		return m, tea.Batch(cmds...)
 
 	case DataMsg:
-		prevSummary, hadPrevSummary := m.SummaryCache[msg.Key]
-		prevData, hadPrevData := m.DataCache[msg.Key]
-		wasLoading := m.LoadingMap[msg.Key]
+		prevSnapshot := cloneToken(m.findAccountByKey(msg.AccountKey))
+		m.applyAccountSnapshot(msg.AccountKey, msg.Token)
 
-		m.DataCache[msg.Key] = msg.Data
-		m.SummaryCache[msg.Key] = msg.Summary
-		m.LoadingMap[msg.Key] = false
-		delete(m.ErrorsMap, msg.Key)
-
-		if m.ActiveTokenIdx >= 0 && m.ActiveTokenIdx < len(m.Tokens) && msg.Key == tokenKey(m.Tokens[m.ActiveTokenIdx]) {
-			m.Data = msg.Data
-			m.Summary = msg.Summary
-			m.Loading = false
-			m.Err = nil
-			m.startBucketAnimations(msg.Key, prevSummary, hadPrevSummary, msg.Summary, wasLoading)
-			m.startModelAnimations(msg.Key, prevData, hadPrevData, msg.Data, wasLoading)
+		if m.UsageData == nil {
+			m.UsageData = make(map[string]api.AccountQuota)
+			m.LoadingMap = make(map[string]bool)
+			m.ErrorsMap = make(map[string]error)
 		}
-		return m, tea.Batch(m.fetchNextCmd(), m.ensureAnimationTickCmd())
-
-	case ErrMsg:
-		if msg.Key != "" {
-			m.ErrorsMap[msg.Key] = msg.Err
-			m.LoadingMap[msg.Key] = false
+		if m.ExhaustedSticky == nil {
+			m.ExhaustedSticky = make(map[string]bool)
 		}
-		if m.ActiveTokenIdx >= 0 && m.ActiveTokenIdx < len(m.Tokens) && msg.Key == tokenKey(m.Tokens[m.ActiveTokenIdx]) {
-			if _, ok := m.DataCache[msg.Key]; !ok {
-				m.Err = msg.Err
-				m.Loading = false
+
+		var (
+			prevData    api.AccountQuota
+			hadPrevData bool
+			wasLoading  bool
+		)
+		stateChanged := false
+		if msg.AccountKey != "" {
+			prevData, hadPrevData = m.UsageData[msg.AccountKey]
+			wasLoading = m.LoadingMap[msg.AccountKey]
+			silent := m.silentRefresh[msg.AccountKey]
+			delete(m.silentRefresh, msg.AccountKey)
+			m.UsageData[msg.AccountKey] = msg.Data
+			stateChanged = m.setExhaustedStickyIfConfirmed(msg.AccountKey, msg.Data) || stateChanged
+			m.LoadingMap[msg.AccountKey] = false
+			delete(m.ErrorsMap, msg.AccountKey)
+			if !silent {
+				if m.CompactMode {
+					m.startCompactBarAnimation(msg.AccountKey, prevData, hadPrevData, msg.Data, wasLoading)
+				} else {
+					delete(m.compactBarAnimations, msg.AccountKey)
+				}
+				if msg.AccountKey == m.activeAccountKey() {
+					m.startTabWindowAnimations(msg.AccountKey, prevData, hadPrevData, msg.Data, wasLoading, tabLoadAnimationDuration)
+				}
 			}
-		} else if msg.Key == "" {
-			m.Err = msg.Err
-			m.Loading = false
 		}
-		m.LoggingIn = false
+		cmds := []tea.Cmd{m.fetchNextCmd(), m.ensureAnimationTickCmd()}
+		if stateChanged {
+			cmds = append(cmds, SaveUIStateSnapshotCmd(m.uiStateSnapshot()))
+		}
+		nextCmd := tea.Batch(cmds...)
+
+		if msg.AccountKey != "" && msg.AccountKey != m.activeAccountKey() {
+			return m, nextCmd
+		}
+		m.Data = msg.Data.Models
+		m.Summary = msg.Data.Summary
+		m.Loading = false
+		m.Err = nil
+		if msg.ReloadAccounts {
+			activeKey := msg.ReloadActiveKey
+			if activeKey == "" {
+				activeKey = msg.AccountKey
+			}
+			return m, tea.Batch(ReloadAccountsCmd(activeKey), nextCmd)
+		}
+		if prevSnapshot != nil && msg.Token != nil {
+			prevEmail := strings.TrimSpace(prevSnapshot.Email)
+			nextEmail := strings.TrimSpace(msg.Token.Email)
+			prevPath := strings.TrimSpace(prevSnapshot.FilePath)
+			nextPath := strings.TrimSpace(msg.Token.FilePath)
+			if (prevEmail == "" && nextEmail != "") || (prevPath != "" && nextPath != "" && prevPath != nextPath) {
+				return m, tea.Batch(ReloadAccountsCmd(msg.AccountKey), nextCmd)
+			}
+		}
+		return m, nextCmd
+
+	case NoticeMsg:
+		m.Loading = false
+		m.Err = nil
+		m.Notice = msg.Text
+		if msg.Text == "" {
+			return m, nil
+		}
+		m.noticeSeq++
+		return m, scheduleNoticeClearCmd(m.noticeSeq)
+
+	case NoticeTimeoutMsg:
+		if msg.Seq != m.noticeSeq {
+			return m, nil
+		}
+		m.Notice = ""
 		return m, nil
 
+	case AddAccountLoginStartedMsg:
+		m.AddAccountLoginVisible = true
+		m.AddAccountLoginURL = strings.TrimSpace(msg.AuthURL)
+		m.AddAccountBrowserFailed = msg.BrowserOpenFailed
+		m.AddAccountLoginStatus = ""
+		m.Loading = false
+		m.Err = nil
+		m.Notice = ""
+		return m, PollAddAccountLoginCmd()
+
+	case AddAccountLoginPendingMsg:
+		if !m.AddAccountLoginVisible {
+			return m, nil
+		}
+		return m, PollAddAccountLoginCmd()
+
+	case AddAccountLoginFinishedMsg:
+		if !m.AddAccountLoginVisible {
+			return m, nil
+		}
+		m.AddAccountLoginVisible = false
+		m.AddAccountLoginURL = ""
+		m.AddAccountBrowserFailed = false
+		m.AddAccountLoginStatus = ""
+		m.Loading = false
+		if msg.Err != nil {
+			m.Err = fmt.Errorf("login failed: %w", msg.Err)
+			return m, nil
+		}
+		if msg.Token == nil {
+			m.Err = fmt.Errorf("login failed: empty account result")
+			return m, nil
+		}
+		return m, FinalizeAddAccountLoginCmd(msg.Token)
+
+	case AddAccountLoginCopyResultMsg:
+		if !m.AddAccountLoginVisible {
+			return m, nil
+		}
+		if msg.Err != nil {
+			m.AddAccountLoginStatus = msg.Err.Error()
+			return m, nil
+		}
+		m.AddAccountLoginStatus = strings.TrimSpace(msg.Text)
+		return m, nil
+
+	case ErrMsg:
+		if m.ErrorsMap == nil {
+			m.ErrorsMap = make(map[string]error)
+			m.LoadingMap = make(map[string]bool)
+		}
+		if msg.AccountKey != "" {
+			m.ErrorsMap[msg.AccountKey] = msg.Err
+			m.LoadingMap[msg.AccountKey] = false
+			delete(m.silentRefresh, msg.AccountKey)
+			delete(m.compactBarAnimations, msg.AccountKey)
+			if msg.AccountKey == m.activeAccountKey() {
+				m.clearTabWindowAnimations()
+			}
+		}
+		nextCmd := tea.Batch(m.fetchNextCmd(), m.ensureAnimationTickCmd())
+		if msg.AccountKey != "" && msg.AccountKey != m.activeAccountKey() {
+			return m, nextCmd
+		}
+		m.Loading = false
+		m.Err = msg.Err
+		m.Notice = ""
+		m.AddAccountLoginVisible = false
+		m.AddAccountLoginURL = ""
+		m.AddAccountBrowserFailed = false
+		m.AddAccountLoginStatus = ""
+		m.resetDeleteState()
+		return m, nextCmd
+
+	case UpdateAvailableMsg:
+		version := strings.TrimSpace(msg.Version)
+		if version == "" {
+			return m, nil
+		}
+		if update.SupportsAutoUpdate(msg.Method) {
+			m.UpdatePromptMethod = msg.Method
+		}
+		if m.UpdatePromptVersion == "" || update.IsNewer(version, m.UpdatePromptVersion) {
+			m.UpdatePromptVersion = version
+		}
+		if update.SupportsAutoUpdate(m.UpdatePromptMethod) {
+			m.UpdateAvailableHint = "Update available • press u"
+		}
+		return m, nil
+
+	case progress.FrameMsg:
+		defaultModel, defaultCmd := m.defaultProgress.Update(msg)
+		m.defaultProgress = defaultModel.(progress.Model)
+
+		shortModel, shortCmd := m.shortProgress.Update(msg)
+		m.shortProgress = shortModel.(progress.Model)
+
+		return m, tea.Batch(defaultCmd, shortCmd)
+
 	case AnimationFrameMsg:
-		if !m.advanceBarAnimations(msg.Now) {
+		if !m.advanceAnimations(msg.Now) {
 			m.animationTicking = false
 			return m, nil
 		}
 		return m, animationTickCmd()
 
-	case NoticeTimeoutMsg:
-		if msg.Seq == m.noticeSeq {
-			m.Notice = ""
-		}
-		return m, nil
+	case AutoRefreshTickMsg:
+		return m.handleAutoRefreshTick(msg.Now)
 	}
 
 	return m, nil
 }
 
-func (m Model) switchToActive() (tea.Model, tea.Cmd) {
-	key := tokenKey(m.Tokens[m.ActiveTokenIdx])
-	if data, ok := m.DataCache[key]; ok {
-		m.Data = data
-		m.Summary = m.SummaryCache[key]
-		m.Loading = false
-		m.Err = nil
-		m.startBucketAnimationsFromZero(key, m.Summary)
-		m.startModelAnimationsFromZero(key, m.Data)
-		return m, tea.Batch(FetchData(m.Tokens[m.ActiveTokenIdx]), m.ensureAnimationTickCmd())
-	}
-	m.Loading = true
-	m.Err = nil
-	return m, FetchData(m.Tokens[m.ActiveTokenIdx])
-}
-
-func (m Model) deleteActiveAccount() (tea.Model, tea.Cmd) {
-	token := m.Tokens[m.ActiveTokenIdx]
-	key := tokenKey(token)
-	if err := os.Remove(token.FilePath); err == nil {
-		m.Tokens = append(m.Tokens[:m.ActiveTokenIdx], m.Tokens[m.ActiveTokenIdx+1:]...)
-		delete(m.DataCache, key)
-		delete(m.SummaryCache, key)
-		delete(m.LoadingMap, key)
-		delete(m.ErrorsMap, key)
-		m.removeAnimationsForAccount(key)
-		m.pruneBarAnimations()
-		m.DeleteConfirm = false
-		if len(m.Tokens) == 0 {
-			m.ActiveTokenIdx = 0
-			m.Data = api.AllModelsData{}
-			m.Summary = api.QuotaSummaryData{}
-			return m, nil
-		}
-		if m.ActiveTokenIdx >= len(m.Tokens) {
-			m.ActiveTokenIdx = len(m.Tokens) - 1
-		}
-		return m.switchToActive()
-	}
-	m.DeleteConfirm = false
-	if len(m.Tokens) > 0 {
-		if m.ActiveTokenIdx >= len(m.Tokens) {
-			m.ActiveTokenIdx = len(m.Tokens) - 1
-		}
-		return m.switchToActive()
-	}
-	return m, nil
-}
-
-func scheduleNoticeClearCmd(seq int) tea.Cmd {
-	return tea.Tick(2*time.Second, func(_ time.Time) tea.Msg {
-		return NoticeTimeoutMsg{Seq: seq}
-	})
-}
-
-func tokenKey(t *config.TokenFile) string {
-	if t == nil {
-		return ""
-	}
-	return t.FilePath
-}
-
-func FetchData(tokenFile *config.TokenFile) tea.Cmd {
-	key := tokenKey(tokenFile)
-	return func() tea.Msg {
-		if auth.IsExpired(tokenFile.Expired) {
-			if err := auth.RefreshToken(tokenFile); err != nil {
-				return ErrMsg{Key: key, Err: fmt.Errorf("token expired and refresh failed: %w", err)}
-			}
-		}
-
-		summary, err := api.CallQuotaSummary(tokenFile.AccessToken)
-		if err != nil {
-			return ErrMsg{Key: key, Err: err}
-		}
-
-		data, err := api.CallAPI(tokenFile.AccessToken)
-		if err != nil {
-			return ErrMsg{Key: key, Err: err}
-		}
-
-		return DataMsg{Key: key, Data: data, Summary: summary}
-	}
-}
-
-func LoginCmd() tea.Msg {
-	token, err := auth.LoginFlow()
-	if err != nil {
-		return ErrMsg{Key: "", Err: fmt.Errorf("login failed: %w", err)}
-	}
-	return NewTokenMsg{Token: token}
+func (m Model) PendingUpdate() (update.Method, bool) {
+	return m.pendingUpdateMethod, m.hasPendingUpdateMethod
 }

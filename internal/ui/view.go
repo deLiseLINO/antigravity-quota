@@ -1,36 +1,39 @@
 package ui
 
 import (
-	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-
-	"github.com/deLiseLINO/antigravity-quota/internal/api"
 )
+
+const headerUpdateHintGap = 6
 
 func (m Model) View() string {
 	var s strings.Builder
 	modal := m.currentOverlayModal()
 
-	s.WriteString(TitleStyle.Render("🚀 Antigravity Quota"))
+	s.WriteString(m.renderHeader())
 	s.WriteString("\n")
 
-	if len(m.Tokens) > 0 {
-		s.WriteString(m.renderAccountTabs())
-		s.WriteString("\n\n")
+	if len(m.Accounts) > 0 {
+		if !m.CompactMode {
+			s.WriteString(m.renderAccountTabs())
+			s.WriteString("\n\n")
+		} else {
+			s.WriteString("\n")
+		}
 	}
 
-	if m.Loading && len(m.Tokens) > 0 && !m.hasCachedDisplayData() {
-		s.WriteString(m.renderGroupsLoadingSkeleton())
+	if m.CompactMode {
+		s.WriteString(m.renderCompactView())
 	} else {
-		switch m.Mode {
-		case ModeGroups:
-			s.WriteString(m.renderGroupsView())
-		case ModeAll:
-			s.WriteString(m.renderAllView())
+		if m.Loading && !m.hasCachedDisplayData() {
+			s.WriteString(m.renderWindowsLoadingSkeleton())
+		} else if account := m.activeAccount(); account != nil {
+			s.WriteString(m.renderWindowsView())
+		} else {
+			s.WriteString("\n")
 		}
 	}
 
@@ -52,6 +55,7 @@ func (m Model) View() string {
 	containerStyle = containerStyle.Align(hAlign, vAlign)
 
 	baseView := containerStyle.Render(content)
+	baseView = m.overlayUpdateHint(baseView)
 
 	if modal != "" {
 		body, footerArea := splitFooterArea(baseView, lipgloss.Height(footer))
@@ -76,358 +80,95 @@ func (m Model) preferredContentWidth() int {
 	return usable
 }
 
-func (m Model) renderFooter() string {
-	return "←→ Switch • r Refresh • tab Mode • n Add • x Delete • ? Help • q Quit"
+func (m Model) renderHeader() string {
+	return TitleStyle.Render("🚀 Antigravity Quota")
 }
 
-func (m Model) activeTokenKey() string {
-	if m.ActiveTokenIdx < 0 || m.ActiveTokenIdx >= len(m.Tokens) {
-		return ""
+func (m Model) renderFooter() string {
+	if m.CompactMode {
+		return "↑↓ Move • Enter Menu • ? Help • q Quit"
 	}
-	return tokenKey(m.Tokens[m.ActiveTokenIdx])
+	return "←→ Move • Enter Menu • ? Help • q Quit"
 }
 
 func (m Model) hasCachedDisplayData() bool {
-	if m.ActiveTokenIdx < 0 || m.ActiveTokenIdx >= len(m.Tokens) {
-		return false
-	}
-	key := tokenKey(m.Tokens[m.ActiveTokenIdx])
+	key := m.activeAccountKey()
 	if key == "" {
 		return false
 	}
-	if m.Mode == ModeGroups {
-		_, ok := m.SummaryCache[key]
-		return ok
-	}
-	_, ok := m.DataCache[key]
+	_, ok := m.UsageData[key]
 	return ok
 }
 
-func (m Model) renderGroupsView() string {
-	var s strings.Builder
-	accountKey := m.activeTokenKey()
-	for _, group := range m.Summary.Groups {
-		s.WriteString(GroupHeaderStyle.Render(group.DisplayName))
-		s.WriteString("\n")
-		buckets := make([]api.QuotaBucket, 0, len(group.Buckets))
-		for _, bucket := range group.Buckets {
-			if bucket.Disabled {
-				continue
-			}
-			buckets = append(buckets, bucket)
-		}
-		sort.SliceStable(buckets, func(i, j int) bool {
-			return bucketOrder(buckets[i]) < bucketOrder(buckets[j])
-		})
-		for _, bucket := range buckets {
-			s.WriteString(m.renderBucketRow(bucket, accountKey))
-			s.WriteString("\n")
+func (m Model) overlayUpdateHint(base string) string {
+	hint := strings.TrimSpace(m.UpdateAvailableHint)
+	if hint == "" {
+		return base
+	}
+
+	lines := strings.Split(base, "\n")
+	if len(lines) == 0 {
+		return base
+	}
+
+	canvasWidth := 0
+	for _, line := range lines {
+		if width := ansi.StringWidth(line); width > canvasWidth {
+			canvasWidth = width
 		}
 	}
-	return s.String()
+	if canvasWidth == 0 {
+		return base
+	}
+
+	titleIdx := firstNonEmptyLine(lines)
+	if titleIdx < 0 {
+		return base
+	}
+
+	hintRendered := UpdateHintStyle.Render(hint)
+	hintWidth := ansi.StringWidth(hintRendered)
+	if hintWidth+2 > canvasWidth {
+		return base
+	}
+
+	candidates := []int{titleIdx, titleIdx + 1}
+	for _, idx := range candidates {
+		if idx < 0 || idx >= len(lines) {
+			continue
+		}
+		rightEdge := lineRightEdge(lines[idx])
+		startX := canvasWidth - hintWidth
+		if idx == titleIdx {
+			startX = rightEdge + headerUpdateHintGap
+		}
+		if startX+hintWidth > canvasWidth {
+			continue
+		}
+		if startX < rightEdge+2 {
+			continue
+		}
+
+		line := padANSI(lines[idx], canvasWidth)
+		left := ansi.Cut(line, 0, startX)
+		right := ansi.Cut(line, startX+hintWidth, canvasWidth)
+		lines[idx] = left + hintRendered + right
+		return strings.Join(lines, "\n")
+	}
+
+	return base
 }
 
-func (m Model) renderGroupsLoadingSkeleton() string {
-	var s strings.Builder
-	s.WriteString(GroupHeaderStyle.Render("Loading..."))
-	s.WriteString("\n")
-	for range 3 {
-		s.WriteString(m.renderSkeletonRow())
-		s.WriteString("\n")
-	}
-	return s.String()
-}
-
-func bucketLabel(b api.QuotaBucket) string {
-	if isFiveHourBucket(b) {
-		return "5 hour"
-	}
-	if isWeeklyBucket(b) {
-		return "Weekly"
-	}
-	name := b.DisplayName
-	if name == "" {
-		name = b.Window
-	}
-	if name == "" {
-		name = b.BucketID
-	}
-	return name
-}
-
-func isFiveHourBucket(b api.QuotaBucket) bool {
-	haystack := strings.ToLower(b.BucketID + " " + b.Window + " " + b.DisplayName)
-	return strings.Contains(haystack, "5h") ||
-		strings.Contains(haystack, "5 h") ||
-		strings.Contains(haystack, "five hour")
-}
-
-func isWeeklyBucket(b api.QuotaBucket) bool {
-	haystack := strings.ToLower(b.BucketID + " " + b.Window + " " + b.DisplayName)
-	return strings.Contains(haystack, "week")
-}
-
-func bucketOrder(b api.QuotaBucket) int {
-	switch {
-	case isFiveHourBucket(b):
-		return 0
-	case isWeeklyBucket(b):
-		return 1
-	default:
-		return 2
-	}
-}
-
-func (m Model) renderBucketRow(b api.QuotaBucket, accountKey string) string {
-	var s strings.Builder
-
-	key := bucketAnimationKey(accountKey, b)
-	ratio := m.barRatio(key, clampRatio(b.RemainingFraction))
-
-	nameWidth, barWidth, percentWidth, resetWidth := m.rowLayout()
-	leadOffset := m.leadOffset()
-	name := truncateLabel(bucketLabel(b), nameWidth)
-	alignedName := padRight(name, nameWidth)
-	percentText := fmt.Sprintf("%.0f%%", b.RemainingFraction*100)
-	if ansi.StringWidth(percentText) > percentWidth {
-		percentText = truncateLabel(percentText, percentWidth)
-	}
-	resetText := truncateLabelFromLeft(formatResetText(b.ResetTime), resetWidth)
-	gradientStart, gradientEnd := barGradientForBucket(b)
-
-	s.WriteString(strings.Repeat(" ", leadOffset))
-	s.WriteString(windowRowIndent)
-	s.WriteString(LabelStyle.Render(alignedName))
-	s.WriteString(" ")
-	s.WriteString(renderSmoothBar(barWidth, ratio, gradientStart, gradientEnd))
-	s.WriteString(" ")
-	s.WriteString(PercentStyle.Copy().Width(percentWidth).Render(percentText))
-	if resetWidth > 0 && strings.TrimSpace(resetText) != "" {
-		s.WriteString(ResetTimeStyle.Copy().Width(resetWidth).Render(resetText))
-	}
-
-	return s.String()
-}
-
-func (m Model) renderSkeletonRow() string {
-	var s strings.Builder
-	nameWidth, barWidth, percentWidth, resetWidth := m.rowLayout()
-	leadOffset := m.leadOffset()
-	name := truncateLabel("Loading...", nameWidth)
-	alignedName := padRight(name, nameWidth)
-	status := truncateLabelStrict("Loading...", resetWidth)
-
-	s.WriteString(strings.Repeat(" ", leadOffset))
-	s.WriteString(windowRowIndent)
-	s.WriteString(LabelStyle.Render(alignedName))
-	s.WriteString(" ")
-	s.WriteString(renderSmoothBar(barWidth, 0, defaultBarGradientStart, defaultBarGradientEnd))
-	s.WriteString(" ")
-	s.WriteString(PercentStyle.Copy().Width(percentWidth).Render("..."))
-	if resetWidth > 0 && strings.TrimSpace(status) != "" {
-		s.WriteString(ResetTimeStyle.Copy().Width(resetWidth).Render(status))
-	}
-	return s.String()
-}
-
-func (m Model) renderAllView() string {
-	var s strings.Builder
-	accountKey := m.activeTokenKey()
-
-	s.WriteString(GroupHeaderStyle.Render(fmt.Sprintf("All Models (%d)", len(m.Data.All))))
-	s.WriteString("\n")
-
-	var claudeModels, geminiModels, otherModels []api.ModelQuota
-	for _, mq := range m.Data.All {
-		if api.IsClaudeModel(mq.Name) {
-			claudeModels = append(claudeModels, mq)
-		} else if api.IsGeminiModel(mq.Name) {
-			geminiModels = append(geminiModels, mq)
-		} else {
-			otherModels = append(otherModels, mq)
+func firstNonEmptyLine(lines []string) int {
+	for i, line := range lines {
+		if strings.TrimSpace(ansi.Strip(line)) != "" {
+			return i
 		}
 	}
-
-	if len(claudeModels) > 0 {
-		s.WriteString("\n")
-		s.WriteString(ClaudeSubheaderStyle.Render("  ▸ Claude"))
-		s.WriteString("\n")
-		for _, mq := range claudeModels {
-			s.WriteString(m.renderModelRow(mq, accountKey))
-		}
-	}
-
-	if len(geminiModels) > 0 {
-		s.WriteString("\n")
-		s.WriteString(GeminiSubheaderStyle.Render("  ▸ Gemini"))
-		s.WriteString("\n")
-		for _, mq := range geminiModels {
-			s.WriteString(m.renderModelRow(mq, accountKey))
-		}
-	}
-
-	if len(otherModels) > 0 {
-		s.WriteString("\n")
-		s.WriteString(OtherSubheaderStyle.Render("  ▸ Other"))
-		s.WriteString("\n")
-		for _, mq := range otherModels {
-			s.WriteString(m.renderModelRow(mq, accountKey))
-		}
-	}
-
-	return s.String()
+	return -1
 }
 
-func (m Model) renderModelRow(mq api.ModelQuota, accountKey string) string {
-	var s strings.Builder
-
-	key := modelAnimationKey(accountKey, mq)
-	ratio := m.barRatio(key, clampRatio(mq.Quota))
-
-	nameWidth, barWidth, percentWidth, resetWidth := m.rowLayout()
-	leadOffset := m.leadOffset()
-	name := truncateLabel(mq.Name, nameWidth)
-	alignedName := padRight(name, nameWidth)
-	percentText := fmt.Sprintf("%.0f%%", mq.Quota*100)
-	if ansi.StringWidth(percentText) > percentWidth {
-		percentText = truncateLabel(percentText, percentWidth)
-	}
-	resetText := truncateLabelFromLeft(formatResetText(mq.ResetTime), resetWidth)
-	gradientStart, gradientEnd := barGradientForModel(mq.Name)
-
-	s.WriteString(strings.Repeat(" ", leadOffset))
-	s.WriteString(windowRowIndent)
-	s.WriteString(LabelStyle.Render(alignedName))
-	s.WriteString(" ")
-	s.WriteString(renderSmoothBar(barWidth, ratio, gradientStart, gradientEnd))
-	s.WriteString(" ")
-	s.WriteString(PercentStyle.Copy().Width(percentWidth).Render(percentText))
-	if resetWidth > 0 && strings.TrimSpace(resetText) != "" {
-		s.WriteString(ResetTimeStyle.Copy().Width(resetWidth).Render(resetText))
-	}
-
-	return s.String()
-}
-
-func (m Model) rowLayout() (nameWidth, barWidth, percentWidth, resetWidth int) {
-	nameWidth = 22
-	barWidth = m.barWidth
-	percentWidth = 5
-	resetWidth = 26
-
-	if m.Width <= 0 {
-		return
-	}
-
-	const (
-		minNameWidth      = 6
-		minNameSoftWidth  = 8
-		minBarWidth       = 8
-		minBarSoftWidth   = 10
-		minPercentWidth   = 4
-		minResetWidth     = 0
-		minResetSoftWidth = 8
-		gapsWidth         = 2
-		resetMarginLeft   = 2
-	)
-
-	available := m.preferredContentWidth() - ansi.StringWidth(windowRowIndent)
-	if available <= 0 {
-		return
-	}
-	switch contentWidth := m.preferredContentWidth(); {
-	case contentWidth <= 104 && available > 24:
-		available -= 8
-	case contentWidth <= 120 && available > 24:
-		available -= 4
-	}
-
-	used := nameWidth + barWidth + percentWidth + resetWidth + gapsWidth + resetMarginLeft
-	shortage := used - available
-	if shortage <= 0 {
-		return
-	}
-
-	reduce := func(current, minimum int) int {
-		if shortage <= 0 {
-			return current
-		}
-		canReduce := current - minimum
-		if canReduce <= 0 {
-			return current
-		}
-		if canReduce > shortage {
-			canReduce = shortage
-		}
-		shortage -= canReduce
-		return current - canReduce
-	}
-
-	reduceBalanced := func(left, leftMin, right, rightMin int) (int, int) {
-		for shortage > 0 {
-			progressed := false
-			if left > leftMin {
-				left--
-				shortage--
-				progressed = true
-			}
-			if shortage > 0 && right > rightMin {
-				right--
-				shortage--
-				progressed = true
-			}
-			if !progressed {
-				break
-			}
-		}
-		return left, right
-	}
-
-	nameWidth, resetWidth = reduceBalanced(nameWidth, minNameSoftWidth, resetWidth, minResetSoftWidth)
-	barWidth = reduce(barWidth, minBarSoftWidth)
-	percentWidth = reduce(percentWidth, minPercentWidth)
-	nameWidth, resetWidth = reduceBalanced(nameWidth, minNameWidth, resetWidth, minResetWidth)
-	barWidth = reduce(barWidth, minBarWidth)
-	return
-}
-
-func (m Model) rowDisplayWidth() int {
-	nameWidth, barWidth, percentWidth, resetWidth := m.rowLayout()
-	const (
-		gapsWidth       = 2
-		resetMarginLeft = 2
-	)
-	return ansi.StringWidth(windowRowIndent) + nameWidth + barWidth + percentWidth + resetWidth + gapsWidth + resetMarginLeft
-}
-
-func (m Model) leadOffset() int {
-	nameWidth, barWidth, _, _ := m.rowLayout()
-	rowWidth := m.rowDisplayWidth()
-	currentBarCenter := ansi.StringWidth(windowRowIndent) + nameWidth + 1 + (barWidth / 2)
-
-	offset := rowWidth - (2 * currentBarCenter)
-	offset += 4
-	if offset <= 0 {
-		return 0
-	}
-
-	maxOffset := m.preferredContentWidth() - rowWidth
-	if maxOffset < 0 {
-		maxOffset = 0
-	}
-	if offset > maxOffset {
-		offset = maxOffset
-	}
-	return offset
-}
-
-func padRight(value string, width int) string {
-	if width <= 0 {
-		return value
-	}
-	current := ansi.StringWidth(value)
-	if current >= width {
-		return value
-	}
-	return value + strings.Repeat(" ", width-current)
+func lineRightEdge(line string) int {
+	plain := ansi.Strip(line)
+	return ansi.StringWidth(strings.TrimRight(plain, " "))
 }

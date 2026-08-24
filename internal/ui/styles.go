@@ -47,6 +47,20 @@ var (
 				Bold(true).
 				Foreground(lipgloss.Color("252"))
 
+	ActionMenuTitleStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("39"))
+
+	ActionMenuSelectedStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("255"))
+
+	ActionMenuItemStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("252"))
+
+	ActionMenuHintStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("244"))
+
 	ErrorStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("196"))
 
@@ -55,6 +69,10 @@ var (
 
 	NoticeStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("42"))
+
+	UpdateHintStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("39"))
 
 	InfoTitleStyle = lipgloss.NewStyle().
 			Bold(true).
@@ -70,6 +88,10 @@ var (
 			Border(lipgloss.NormalBorder()).
 			BorderForeground(lipgloss.Color("240")).
 			Padding(0, 1)
+
+	CompactExhaustedHeaderStyle = lipgloss.NewStyle().
+					Bold(true).
+					Foreground(lipgloss.Color("251"))
 
 	BarEmptyStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("238"))

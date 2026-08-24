@@ -15,6 +15,7 @@ type TokenFile struct {
 	ExpiresIn    int    `json:"expires_in"`
 	Type         string `json:"type"`
 	Email        string `json:"email"`
+	Key          string `json:"-"` // Stable account identifier (token file path)
 	FilePath     string `json:"-"` // Path to the file for saving updates
 }
 
@@ -60,6 +61,7 @@ func LoadAllTokens() ([]*TokenFile, error) {
 			}
 
 			tokenFile.FilePath = filePath
+			tokenFile.Key = filePath
 			if tokenFile.AccessToken != "" {
 				tokens = append(tokens, &tokenFile)
 			}
