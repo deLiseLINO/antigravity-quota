@@ -223,6 +223,225 @@ func TestApplyAGYPreservesWireDataAndWritesSelectedFields(t *testing.T) {
 	}
 }
 
+func TestApplyAGYInvalidatesUnifiedUserStatusPayloadPreservingWireData(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+	oauthTopic := topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 7, nil), nil)
+
+	userStatusUnknown := appendBytesField(nil, 86, []byte("user-status-topic-unknown"))
+	unrelated := topicEntryFixture("unrelated", rowFixture([]byte("unrelated-user-status"), 11, appendFixed64Field(nil, 85, 0x1122334455667788)), appendBytesField(nil, 84, []byte("entry-unknown")))
+	oldStatus := userStatusFixture("dimarotnoff@gmail.com")
+	statusRowUnknown := appendFixed64Field(nil, 83, 0x8877665544332211)
+	statusEntryUnknown := appendBytesField(nil, 82, []byte("status-entry-unknown"))
+	userStatusTopic := append(userStatusUnknown, unrelated...)
+	userStatusTopic = append(userStatusTopic, topicEntryFixture(agyUserStatusSentinel, rowFixture(oldStatus, 42, statusRowUnknown), statusEntryUnknown)...)
+
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(oauthTopic),
+		agyUserStatusItemKey: base64.StdEncoding.EncodeToString(userStatusTopic),
+		agyAuthStatusItemKey: `{"email":"old@example.com","apiKey":"old-api-key","unknown":{"keep":true}}`,
+	})
+	beforeEntry := topicEntryByKey(t, userStatusTopic, agyUserStatusSentinel)
+	beforeEntryParts, err := parseWireMessage(beforeEntry)
+	if err != nil {
+		t.Fatalf("parse fixture UserStatus entry: %v", err)
+	}
+	beforeRow, found, err := bytesField(beforeEntryParts, 2)
+	if err != nil || !found {
+		t.Fatalf("fixture UserStatus row missing: found=%v err=%v", found, err)
+	}
+	beforeRowParts, err := parseWireMessage(beforeRow)
+	if err != nil {
+		t.Fatalf("parse fixture UserStatus row: %v", err)
+	}
+	beforeValue, found, err := stringField(beforeRowParts, 1)
+	if err != nil || !found {
+		t.Fatalf("fixture UserStatus payload missing: found=%v err=%v", found, err)
+	}
+	beforePayload, err := decodeBase64(beforeValue, "fixture UserStatus payload")
+	if err != nil {
+		t.Fatalf("decode fixture UserStatus payload: %v", err)
+	}
+	beforePayloadParts, err := parseWireMessage(beforePayload)
+	if err != nil {
+		t.Fatalf("parse fixture UserStatus payload: %v", err)
+	}
+	beforeEmail, found, err := stringField(beforePayloadParts, 7)
+	if err != nil || !found || beforeEmail != "dimarotnoff@gmail.com" {
+		t.Fatalf("fixture UserStatus email = %q, found=%v err=%v", beforeEmail, found, err)
+	}
+
+	beforeStatusParts, err := parseWireMessage(userStatusTopic)
+	if err != nil {
+		t.Fatalf("parse fixture UserStatus Topic: %v", err)
+	}
+	beforeUnrelated := beforeStatusParts[1].raw
+
+	if err := ApplyAccountToAGYAt(path, &TokenFile{
+		AccessToken:  "new-access",
+		RefreshToken: "new-refresh",
+		Email:        "new@example.com",
+	}); err != nil {
+		t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
+	}
+
+	afterStatusEncoded := readAGYItem(t, path, agyUserStatusItemKey)
+	afterStatusTopic, err := decodeBase64(afterStatusEncoded, "test UserStatus Topic")
+	if err != nil {
+		t.Fatalf("decode updated UserStatus Topic: %v", err)
+	}
+	afterStatusParts, err := parseWireMessage(afterStatusTopic)
+	if err != nil {
+		t.Fatalf("parse updated UserStatus Topic: %v", err)
+	}
+	if !bytes.Equal(afterStatusParts[1].raw, beforeUnrelated) {
+		t.Fatalf("unrelated UserStatus Topic entry changed")
+	}
+	if got := rawWireField(afterStatusParts, 86, protowire.BytesType); !bytes.Equal(got, userStatusUnknown) {
+		t.Fatalf("UserStatus Topic unknown field changed")
+	}
+
+	statusEntry := topicEntryByKey(t, afterStatusTopic, agyUserStatusSentinel)
+	statusParts, err := parseWireMessage(statusEntry)
+	if err != nil {
+		t.Fatalf("parse updated UserStatus entry: %v", err)
+	}
+	statusRow, found, err := bytesField(statusParts, 2)
+	if err != nil || !found {
+		t.Fatalf("updated UserStatus row missing: found=%v err=%v", found, err)
+	}
+	statusRowParts, err := parseWireMessage(statusRow)
+	if err != nil {
+		t.Fatalf("parse updated UserStatus row: %v", err)
+	}
+	if got := rawWireField(statusRowParts, 2, protowire.VarintType); !bytes.Equal(got, rawWireFieldMust(t, rowFixture(oldStatus, 42, statusRowUnknown), 2, protowire.VarintType)) {
+		t.Fatalf("UserStatus row eTag changed")
+	}
+	if got := rawWireField(statusRowParts, 83, protowire.Fixed64Type); !bytes.Equal(got, statusRowUnknown) {
+		t.Fatalf("UserStatus row unknown field changed")
+	}
+	statusValue, found, err := stringField(statusRowParts, 1)
+	if err != nil || !found {
+		t.Fatalf("updated UserStatus payload missing: found=%v err=%v", found, err)
+	}
+	if statusValue != "" {
+		t.Fatalf("updated UserStatus payload = %q, want empty protobuf payload", statusValue)
+	}
+	if got := rawWireField(statusRowParts, 1, protowire.BytesType); !bytes.Equal(got, appendStringField(nil, 1, "")) {
+		t.Fatalf("UserStatus payload field was not replaced with an empty string")
+	}
+	if got := rawWireField(statusParts, 82, protowire.BytesType); !bytes.Equal(got, statusEntryUnknown) {
+		t.Fatalf("UserStatus entry unknown field changed")
+	}
+}
+
+func TestApplyAGYPreservesMatchingUnifiedUserStatusPayload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+	oauthTopic := topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 7, nil), nil)
+	userStatusTopic := topicEntryFixture(agyUserStatusSentinel, rowFixture(userStatusFixture("new@example.com"), 42, appendFixed64Field(nil, 83, 0x8877665544332211)), nil)
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(oauthTopic),
+		agyUserStatusItemKey: base64.StdEncoding.EncodeToString(userStatusTopic),
+		agyAuthStatusItemKey: `{"email":"new@example.com","apiKey":"old-api-key"}`,
+	})
+	beforeUserStatus := readAGYItem(t, path, agyUserStatusItemKey)
+
+	if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", Email: " NEW@EXAMPLE.COM "}); err != nil {
+		t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
+	}
+	if got := readAGYItem(t, path, agyUserStatusItemKey); got != beforeUserStatus {
+		t.Fatal("matching UserStatus identity was invalidated")
+	}
+}
+
+func TestApplyAGYInvalidatesUnifiedUserStatusWhenIdentityIsUnknown(t *testing.T) {
+	for _, testCase := range []struct {
+		name          string
+		storedEmail   string
+		selectedEmail string
+	}{
+		{name: "selected email empty", storedEmail: "old@example.com"},
+		{name: "stored email empty", selectedEmail: "new@example.com"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.vscdb")
+			oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+			oauthTopic := topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 7, nil), nil)
+			userStatusTopic := topicEntryFixture(agyUserStatusSentinel, rowFixture(userStatusFixture(testCase.storedEmail), 42, nil), nil)
+			createAGYFixture(t, path, map[string]string{
+				agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(oauthTopic),
+				agyUserStatusItemKey: base64.StdEncoding.EncodeToString(userStatusTopic),
+			})
+
+			if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", Email: testCase.selectedEmail}); err != nil {
+				t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
+			}
+			updatedTopic, err := decodeBase64(readAGYItem(t, path, agyUserStatusItemKey), "test UserStatus Topic")
+			if err != nil {
+				t.Fatalf("decode updated UserStatus Topic: %v", err)
+			}
+			statusEntry := topicEntryByKey(t, updatedTopic, agyUserStatusSentinel)
+			statusParts, err := parseWireMessage(statusEntry)
+			if err != nil {
+				t.Fatalf("parse updated UserStatus entry: %v", err)
+			}
+			row, found, err := bytesField(statusParts, 2)
+			if err != nil || !found {
+				t.Fatalf("updated UserStatus row missing: found=%v err=%v", found, err)
+			}
+			rowParts, err := parseWireMessage(row)
+			if err != nil {
+				t.Fatalf("parse updated UserStatus row: %v", err)
+			}
+			value, found, err := stringField(rowParts, 1)
+			if err != nil || !found || value != "" {
+				t.Fatalf("updated UserStatus payload = %q, found=%v err=%v; want empty", value, found, err)
+			}
+		})
+	}
+}
+
+func TestApplyAGYRejectsMalformedUnifiedUserStatusWithoutChangingAnyState(t *testing.T) {
+	for _, testCase := range []struct {
+		name  string
+		value string
+	}{
+		{name: "invalid base64", value: "not-base64"},
+		{name: "invalid protobuf", value: base64.StdEncoding.EncodeToString([]byte{0x0a})},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.vscdb")
+			oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+			oauthTopic := topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 7, nil), nil)
+			statusRow := appendStringField(nil, 1, testCase.value)
+			statusRow = append(statusRow, appendVarintField(nil, 2, 42)...)
+			userStatusTopic := topicEntryFixture(agyUserStatusSentinel, statusRow, nil)
+			createAGYFixture(t, path, map[string]string{
+				agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(oauthTopic),
+				agyUserStatusItemKey: base64.StdEncoding.EncodeToString(userStatusTopic),
+				agyAuthStatusItemKey: `{"email":"old@example.com","apiKey":"old-api-key"}`,
+			})
+			beforeOAuth := readAGYItem(t, path, agyOAuthTokenItemKey)
+			beforeUserStatus := readAGYItem(t, path, agyUserStatusItemKey)
+			beforeAuthStatus := readAGYItem(t, path, agyAuthStatusItemKey)
+
+			if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh", Email: "new@example.com"}); err == nil {
+				t.Fatal("ApplyAccountToAGYAt() accepted malformed UserStatus")
+			}
+			if got := readAGYItem(t, path, agyOAuthTokenItemKey); got != beforeOAuth {
+				t.Fatal("malformed UserStatus changed OAuth token")
+			}
+			if got := readAGYItem(t, path, agyUserStatusItemKey); got != beforeUserStatus {
+				t.Fatal("malformed UserStatus changed UserStatus")
+			}
+			if got := readAGYItem(t, path, agyAuthStatusItemKey); got != beforeAuthStatus {
+				t.Fatal("malformed UserStatus changed auth status")
+			}
+		})
+	}
+}
+
 func TestApplyAGYReplacesStaleAuthStatusAndPreservesUnknownFields(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -612,6 +831,16 @@ func topicEntryByKey(t *testing.T, topic []byte, wantKey string) []byte {
 	}
 	t.Fatalf("Topic entry %q not found", wantKey)
 	return nil
+}
+
+func userStatusFixture(email string) []byte {
+	var status []byte
+	status = appendVarintField(status, 2, 1)
+	status = appendStringField(status, 3, "status-field-3")
+	status = appendStringField(status, 7, email)
+	status = appendBytesField(status, 33, []byte("entitlement-unknown"))
+	status = appendBytesField(status, 36, []byte("project-unknown"))
+	return status
 }
 
 func oauthInfoFixture(t *testing.T, access, refresh, expiry string, gcp bool) []byte {

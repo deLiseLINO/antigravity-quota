@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -20,8 +21,10 @@ import (
 const (
 	agyStateDBEnv             = "AG_STATE_DB"
 	agyOAuthTokenItemKey      = "antigravityUnifiedStateSync.oauthToken"
+	agyUserStatusItemKey      = "antigravityUnifiedStateSync.userStatus"
 	agyAuthStatusItemKey      = "antigravityAuthStatus"
 	agyOAuthTokenInfoSentinel = "oauthTokenInfoSentinelKey"
+	agyUserStatusSentinel     = "userStatusSentinelKey"
 	agyBusyTimeoutMS          = 5000
 )
 
@@ -148,7 +151,8 @@ func ApplyAccountToAGY(account *TokenFile) error {
 
 // ApplyAccountToAGYAt applies a canonical account to an explicit native state
 // database path. Missing stores are reported and never created. Account-derived
-// auth status caches are invalidated so native Antigravity can refresh them.
+// identity caches are invalidated when their stored identity is unavailable or differs,
+// so native Antigravity can refresh them.
 func ApplyAccountToAGYAt(path string, account *TokenFile) error {
 	if err := validateCanonicalAccount(account); err != nil {
 		return err
@@ -427,7 +431,121 @@ func applyAccountTx(tx *sql.Tx, account *TokenFile) error {
 	} else if _, err := tx.Exec(`INSERT INTO ItemTable (key, value) VALUES (?, ?)`, agyOAuthTokenItemKey, encodedTopic); err != nil {
 		return fmt.Errorf("insert AGY OAuth token: %w", err)
 	}
+	if err := updateUserStatusTx(tx, account); err != nil {
+		return err
+	}
 	return updateAuthStatusTx(tx, account)
+}
+
+func updateUserStatusTx(tx *sql.Tx, account *TokenFile) error {
+	value, found, err := readItemValue(tx, agyUserStatusItemKey)
+	if err != nil {
+		return err
+	}
+	if !found || strings.TrimSpace(value) == "" {
+		return nil
+	}
+
+	topic, err := decodeBase64(value, "UserStatus Topic")
+	if err != nil {
+		return err
+	}
+	updatedTopic, changed, err := invalidateUserStatusTopic(topic, account.Email)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	encodedTopic := base64.StdEncoding.EncodeToString(updatedTopic)
+	if _, err := tx.Exec(`UPDATE ItemTable SET value = ? WHERE key = ?`, encodedTopic, agyUserStatusItemKey); err != nil {
+		return fmt.Errorf("update AGY user status: %w", err)
+	}
+	return nil
+}
+
+func invalidateUserStatusTopic(topic []byte, selectedEmail string) ([]byte, bool, error) {
+	parts, err := parseWireMessage(topic)
+	if err != nil {
+		return nil, false, fmt.Errorf("decode UserStatus Topic protobuf: %w", err)
+	}
+	changed := false
+	for i := range parts {
+		if parts[i].number != 1 || parts[i].typ != protowire.BytesType {
+			continue
+		}
+		entry, err := fieldBytes(parts[i])
+		if err != nil {
+			return nil, false, fmt.Errorf("decode UserStatus Topic entry: %w", err)
+		}
+		entryParts, err := parseWireMessage(entry)
+		if err != nil {
+			return nil, false, fmt.Errorf("decode UserStatus Topic entry protobuf: %w", err)
+		}
+		key, hasKey, err := stringField(entryParts, 1)
+		if err != nil {
+			return nil, false, fmt.Errorf("decode UserStatus Topic entry key: %w", err)
+		}
+		if !hasKey || key != agyUserStatusSentinel {
+			continue
+		}
+
+		row, hasRow, err := bytesField(entryParts, 2)
+		if err != nil {
+			return nil, false, fmt.Errorf("decode UserStatus row: %w", err)
+		}
+		if !hasRow {
+			return nil, false, errors.New("decode UserStatus row: target row missing")
+		}
+		rowParts, err := parseWireMessage(row)
+		if err != nil {
+			return nil, false, fmt.Errorf("decode UserStatus row protobuf: %w", err)
+		}
+		value, hasValue, err := stringField(rowParts, 1)
+		if err != nil {
+			return nil, false, fmt.Errorf("decode UserStatus payload: %w", err)
+		}
+		if !hasValue {
+			continue
+		}
+		payload, err := decodeBase64(value, "UserStatus payload")
+		if err != nil {
+			return nil, false, err
+		}
+		payloadParts, err := parseWireMessage(payload)
+		if err != nil {
+			return nil, false, fmt.Errorf("decode UserStatus payload protobuf: %w", err)
+		}
+		storedEmail, hasStoredEmail, err := stringField(payloadParts, 7)
+		if err != nil {
+			return nil, false, fmt.Errorf("decode UserStatus identity: %w", err)
+		}
+		storedIdentity := normalizeEmail(storedEmail)
+		selectedIdentity := normalizeEmail(selectedEmail)
+		if hasStoredEmail && storedIdentity != "" && selectedIdentity != "" && storedIdentity == selectedIdentity {
+			continue
+		}
+		if value == "" {
+			continue
+		}
+
+		updatedRowParts := replaceStringField(rowParts, 1, "")
+		updatedRow := marshalWireMessage(updatedRowParts)
+		if bytes.Equal(updatedRow, row) {
+			continue
+		}
+		updatedEntryParts := replaceBytesField(entryParts, 2, updatedRow)
+		updatedEntry := marshalWireMessage(updatedEntryParts)
+		if bytes.Equal(updatedEntry, entry) {
+			continue
+		}
+		parts[i].raw = appendBytesField(nil, 1, updatedEntry)
+		changed = true
+	}
+	if !changed {
+		return topic, false, nil
+	}
+	return marshalWireMessage(parts), true, nil
 }
 
 func updateAuthStatusTx(tx *sql.Tx, account *TokenFile) error {
