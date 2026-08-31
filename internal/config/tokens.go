@@ -9,14 +9,15 @@ import (
 )
 
 type TokenFile struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	Expired      string `json:"expired"`
-	ExpiresIn    int    `json:"expires_in"`
-	Type         string `json:"type"`
-	Email        string `json:"email"`
-	Key          string `json:"-"` // Stable account identifier (token file path)
-	FilePath     string `json:"-"` // Path to the file for saving updates
+	AccessToken     string          `json:"access_token"`
+	RefreshToken    string          `json:"refresh_token"`
+	Expired         string          `json:"expired"`
+	ExpiresIn       int             `json:"expires_in"`
+	Type            string          `json:"type"`
+	Email           string          `json:"email"`
+	Key             string          `json:"-"` // Stable account identifier (token file path)
+	FilePath        string          `json:"-"` // Path to the file for saving updates
+	ActiveHarnesses []HarnessTarget `json:"-"` // Non-serialized active target badges
 }
 
 type TokenRefreshResponse struct {
@@ -68,6 +69,7 @@ func LoadAllTokens() ([]*TokenFile, error) {
 		}
 	}
 
+	AnnotateActiveHarnesses(tokens)
 	return tokens, nil
 }
 

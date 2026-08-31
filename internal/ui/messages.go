@@ -63,6 +63,22 @@ type UpdateAvailableMsg struct {
 	Version string
 	Method  update.Method
 }
+type HarnessApplyFinishedMsg struct {
+	ActiveKey string
+	Accounts  []*config.TokenFile
+	Results   []config.HarnessApplyResult
+	Notice    string
+	Err       error
+}
+
+type RestoreOMPFinishedMsg struct {
+	ActiveKey string
+	Accounts  []*config.TokenFile
+	Count     int
+	Path      string
+	Notice    string
+	Err       error
+}
 
 type AnimationFrameMsg struct {
 	Now time.Time

@@ -48,6 +48,30 @@ func TestUIStateRoundTrip(t *testing.T) {
 	}
 }
 
+func TestUIStateLastApplyTargetsRoundTripNormalizesOrderAndDuplicates(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("AGQ_CONFIG_HOME", tmp)
+
+	initial := UIState{LastApplyTargets: []HarnessTarget{HarnessTargetOMP, HarnessTargetAGY, HarnessTargetOMP}}
+	if err := SaveUIState(initial); err != nil {
+		t.Fatalf("save ui state: %v", err)
+	}
+
+	loaded, err := LoadUIState()
+	if err != nil {
+		t.Fatalf("load ui state: %v", err)
+	}
+	want := []HarnessTarget{HarnessTargetAGY, HarnessTargetOMP}
+	if len(loaded.LastApplyTargets) != len(want) {
+		t.Fatalf("target count mismatch: got %d, want %d", len(loaded.LastApplyTargets), len(want))
+	}
+	for i, target := range want {
+		if loaded.LastApplyTargets[i] != target {
+			t.Fatalf("target %d mismatch: got %q, want %q", i, loaded.LastApplyTargets[i], target)
+		}
+	}
+}
+
 func TestLoadUIStateMissingFileReturnsDefault(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("AGQ_CONFIG_HOME", tmp)

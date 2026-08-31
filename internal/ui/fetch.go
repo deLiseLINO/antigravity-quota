@@ -168,6 +168,9 @@ func FetchDataCmd(token *config.TokenFile) tea.Cmd {
 			if err := auth.RefreshToken(&workingToken); err != nil {
 				return ErrMsg{AccountKey: accountKey, Err: fmt.Errorf("token refresh failed: %w", err)}
 			}
+			if err := config.RefreshActiveHarnesses(&workingToken); err != nil {
+				return ErrMsg{AccountKey: accountKey, Err: fmt.Errorf("harness sync after token refresh failed: %w", err)}
+			}
 			reloadAccounts = true
 		}
 
@@ -175,6 +178,9 @@ func FetchDataCmd(token *config.TokenFile) tea.Cmd {
 		if err != nil && api.IsUnauthorized(err) && workingToken.RefreshToken != "" {
 			if refreshErr := auth.RefreshToken(&workingToken); refreshErr != nil {
 				return ErrMsg{AccountKey: accountKey, Err: fmt.Errorf("token refresh failed: %w", refreshErr)}
+			}
+			if syncErr := config.RefreshActiveHarnesses(&workingToken); syncErr != nil {
+				return ErrMsg{AccountKey: accountKey, Err: fmt.Errorf("harness sync after token refresh failed: %w", syncErr)}
 			}
 			reloadAccounts = true
 			summary, err = api.CallQuotaSummary(workingToken.AccessToken)
@@ -187,6 +193,9 @@ func FetchDataCmd(token *config.TokenFile) tea.Cmd {
 		if err != nil && api.IsUnauthorized(err) && workingToken.RefreshToken != "" {
 			if refreshErr := auth.RefreshToken(&workingToken); refreshErr != nil {
 				return ErrMsg{AccountKey: accountKey, Err: fmt.Errorf("token refresh failed: %w", refreshErr)}
+			}
+			if syncErr := config.RefreshActiveHarnesses(&workingToken); syncErr != nil {
+				return ErrMsg{AccountKey: accountKey, Err: fmt.Errorf("harness sync after token refresh failed: %w", syncErr)}
 			}
 			reloadAccounts = true
 			models, err = api.CallAPI(workingToken.AccessToken)

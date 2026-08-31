@@ -82,5 +82,6 @@ func (m Model) uiStateSnapshot() config.UIState {
 		CompactMode:          m.CompactMode,
 		ExhaustedAccountKeys: m.exhaustedStickyKeys(),
 		ActiveAccountKey:     activeKey,
+		LastApplyTargets:     config.NormalizeHarnessTargets(m.LastApplyTargets),
 	}
 }

@@ -146,8 +146,8 @@ func TestRenderActionMenuModalListsPrimaryActions(t *testing.T) {
 	if !strings.Contains(out, "Refresh all") || !strings.Contains(out, "Switch view") || !strings.Contains(out, "Add account") {
 		t.Fatalf("expected global actions in menu:\n%s", out)
 	}
-	if !strings.Contains(out, "1. Refresh quota") || !strings.Contains(out, "4. Refresh all") {
-		t.Fatalf("expected sequential numbering across sections:\n%s", out)
+	if !strings.Contains(out, "1. Apply to harnesses") || !strings.Contains(out, "5. Refresh all") || !strings.Contains(out, "8. Restore all accounts to OMP pool") {
+		t.Fatalf("expected sequential numbering across sections with harness actions:\n%s", out)
 	}
 }
 

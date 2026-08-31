@@ -69,14 +69,31 @@ func (m Model) renderTabsRange(accounts []*config.TokenFile, start, end, activeI
 
 	for i := start; i < end; i++ {
 		account := accounts[i]
-		label := account.Email
-		if label == "" {
-			label = "Unknown"
+		badges := harnessBadgeText(account)
+		badgeWidth := ansi.StringWidth(badges)
+		nameLimit := labelLimit
+		if badgeWidth > 0 {
+			nameLimit = labelLimit - badgeWidth - 1
+			if nameLimit < 0 {
+				nameLimit = 0
+			}
 		}
-		label = truncateLabel(label, labelLimit)
+		label := truncateLabel(accountName(account), nameLimit)
 		labelText := TabInactiveStyle.Render(label)
 		if i == activeIndex {
 			labelText = TabActiveStyle.Render(label)
+		}
+		if badgeWidth > 0 {
+			renderedBadges := renderHarnessBadgeText(account, i == activeIndex)
+			if badgeWidth > labelLimit {
+				renderedBadges = ansi.Cut(renderedBadges, 0, labelLimit)
+			}
+			if label == "" {
+				tabs = append(tabs, renderedBadges)
+			} else {
+				tabs = append(tabs, renderedBadges+" "+labelText)
+			}
+			continue
 		}
 		tabs = append(tabs, labelText)
 	}
