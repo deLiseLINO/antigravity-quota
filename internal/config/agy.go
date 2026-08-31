@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zalando/go-keyring"
 	"google.golang.org/protobuf/encoding/protowire"
 	_ "modernc.org/sqlite"
 )
@@ -26,21 +27,72 @@ const (
 	agyOAuthTokenInfoSentinel = "oauthTokenInfoSentinelKey"
 	agyUserStatusSentinel     = "userStatusSentinelKey"
 	agyBusyTimeoutMS          = 5000
+	agyKeyringService         = "gemini"
+	agyKeyringUser            = "antigravity"
+	agyKeyringAuthMethod      = "consumer"
 )
 
 var (
 	// ErrAGYStateDBNotFound indicates that the native Antigravity state database
 	// is not installed at the requested path.
 	ErrAGYStateDBNotFound = errors.New("native AGY state database not found")
+
+	// ErrAGYKeyringUnsupported indicates that the native AGY keyring contract
+	// has not been verified on the current operating system.
+	ErrAGYKeyringUnsupported = errors.New("native AGY apply currently requires Linux Secret Service")
+
+	agyKeyring agyKeyringStore = systemAGYKeyring{}
 )
 
-// AGYCredential is the native Antigravity credential read from state.vscdb.
+type agyKeyringStore interface {
+	Get(service, user string) (string, error)
+	Set(service, user, password string) error
+	Delete(service, user string) error
+}
+
+// SetAGYKeyringForTesting replaces the native keyring adapter and returns a
+// restore function. It is intended for isolated package tests.
+func SetAGYKeyringForTesting(store agyKeyringStore) func() {
+	previous := agyKeyring
+	if store == nil {
+		agyKeyring = systemAGYKeyring{}
+	} else {
+		agyKeyring = store
+	}
+	return func() {
+		agyKeyring = previous
+	}
+
+}
+
+type systemAGYKeyring struct{}
+
+func (systemAGYKeyring) Get(service, user string) (string, error) {
+	return keyring.Get(service, user)
+}
+
+func (systemAGYKeyring) Set(service, user, password string) error {
+	return keyring.Set(service, user, password)
+}
+
+// AGYApplyCloseWarning is shown before a native AGY mutation.
+const AGYApplyCloseWarning = "Close Antigravity before applying."
+
+// AGYApplyReopenWarning is shown after a successful native AGY mutation.
+const AGYApplyReopenWarning = "Reopen Antigravity after success."
+
+// AGYCredential is the native Antigravity credential read from the
+// authoritative keyring, with optional identity metadata from state.vscdb.
 type AGYCredential struct {
 	AccessToken  string
 	RefreshToken string
 	TokenType    string
 	Expired      string
 	Email        string
+}
+
+func (systemAGYKeyring) Delete(service, user string) error {
+	return keyring.Delete(service, user)
 }
 
 // ResolveAGYStateDB resolves the native Antigravity state database without
@@ -86,11 +138,6 @@ func resolveAGYStateDB(override, homeDir, appData, goos string) (string, error) 
 		filepath.Join(base, "Antigravity IDE", "User", "globalStorage", "state.vscdb"),
 	}
 	for _, path := range candidates {
-		if agyDBHasNonEmptyOAuthToken(path) {
-			return path, nil
-		}
-	}
-	for _, path := range candidates {
 		if isExistingRegularFile(path) {
 			return path, nil
 		}
@@ -98,8 +145,8 @@ func resolveAGYStateDB(override, homeDir, appData, goos string) (string, error) 
 	return candidates[0], nil
 }
 
-// HasExistingAGYAuth reports whether the resolved native store has a usable
-// OAuth access or refresh token.
+// HasExistingAGYAuth reports whether the authoritative native keyring has a
+// usable OAuth access or refresh token.
 func HasExistingAGYAuth() (bool, error) {
 	credential, err := LoadAGYCredential()
 	if err != nil {
@@ -108,8 +155,9 @@ func HasExistingAGYAuth() (bool, error) {
 	return credential != nil && (credential.AccessToken != "" || credential.RefreshToken != ""), nil
 }
 
-// LoadAGYCredential loads the selected native Antigravity credential. A nil
-// credential and nil error means no state database or no OAuth token exists.
+// LoadAGYCredential loads the selected native Antigravity credential. The
+// keyring is authoritative; state.vscdb contributes email metadata only when
+// its token bytes match the keyring token.
 func LoadAGYCredential() (*AGYCredential, error) {
 	path, err := ResolveAGYStateDB()
 	if err != nil {
@@ -118,26 +166,52 @@ func LoadAGYCredential() (*AGYCredential, error) {
 	return LoadAGYCredentialAt(path)
 }
 
-// LoadAGYCredentialAt loads a native credential from an explicit state database
-// path. It does not create the path when it is absent.
+// LoadAGYCredentialAt loads the authoritative native credential from the
+// keyring and optional identity metadata from an explicit state database path.
+// Snapshot open, schema, and decode errors do not invalidate keyring auth.
 func LoadAGYCredentialAt(path string) (*AGYCredential, error) {
-	if !isExistingRegularFile(path) {
+	if err := requireAGYKeyring(); err != nil {
+		return nil, err
+	}
+	keyringState, err := loadAGYKeyringState()
+	if err != nil {
+		return nil, err
+	}
+	if !keyringState.exists {
 		return nil, nil
+	}
+
+	credential, err := keyringCredential(keyringState.envelope)
+	if err != nil {
+		return nil, err
+	}
+	if credential.AccessToken == "" && credential.RefreshToken == "" {
+		return nil, nil
+	}
+
+	if !isExistingRegularFile(path) {
+		return credential, nil
 	}
 	db, err := openAGYDB(path)
 	if err != nil {
-		return nil, fmt.Errorf("open AGY state database: %w", err)
+		return credential, nil
 	}
 	defer db.Close()
-
 	if err := validateItemTable(db); err != nil {
-		return nil, err
+		return credential, nil
 	}
-	return loadAGYCredentialDB(db)
+	snapshot, err := loadAGYCredentialDB(db)
+	if err != nil {
+		return credential, nil
+	}
+	if snapshot != nil && sameAGYToken(credential, snapshot) {
+		credential.Email = snapshot.Email
+	}
+	return credential, nil
 }
 
-// ApplyAccountToAGY applies a canonical account to the selected native
-// Antigravity credential store. Missing stores are reported and never created.
+// ApplyAccountToAGY applies a canonical account to the authoritative native
+// keyring and its state.vscdb snapshots.
 func ApplyAccountToAGY(account *TokenFile) error {
 	if err := validateCanonicalAccount(account); err != nil {
 		return err
@@ -149,45 +223,306 @@ func ApplyAccountToAGY(account *TokenFile) error {
 	return ApplyAccountToAGYAt(path, account)
 }
 
-// ApplyAccountToAGYAt applies a canonical account to an explicit native state
-// database path. Missing stores are reported and never created. Account-derived
-// identity caches are invalidated when their stored identity is unavailable or differs,
-// so native Antigravity can refresh them.
-func ApplyAccountToAGYAt(path string, account *TokenFile) error {
+// ApplyAccountToAGYAt coordinates updates to the native keyring and state.vscdb.
+// The keyring write happens first; a reported pre-commit database failure rolls
+// back its transaction before restoring the captured keyring item (or removing
+// a newly-created item). A commit error is treated as transaction-done and
+// ambiguous, so the keyring is restored and the commit error is reported.
+func ApplyAccountToAGYAt(path string, account *TokenFile) (retErr error) {
 	if err := validateCanonicalAccount(account); err != nil {
+		return err
+	}
+	if err := requireAGYKeyring(); err != nil {
 		return err
 	}
 	if !isExistingRegularFile(path) {
 		return fmt.Errorf("%w: %s", ErrAGYStateDBNotFound, path)
 	}
+	normalizedAccount, err := normalizeAGYAccount(account)
+	if err != nil {
+		return err
+	}
+
+	oldKeyring, err := loadAGYKeyringState()
+	if err != nil {
+		return err
+	}
+	updatedSecret, err := updatedAGYKeyringSecret(oldKeyring, normalizedAccount)
+	if err != nil {
+		return err
+	}
+	if err := agyKeyring.Set(agyKeyringService, agyKeyringUser, updatedSecret); err != nil {
+		return fmt.Errorf("set AGY keyring credential: %w", err)
+	}
+
+	restoreKeyringOnError := func(cause error) error {
+		if restoreErr := restoreAGYKeyring(oldKeyring); restoreErr != nil {
+			return errors.Join(cause, fmt.Errorf("restore AGY keyring credential: %w", restoreErr))
+		}
+		return cause
+	}
+
 	db, err := openAGYDB(path)
 	if err != nil {
-		return fmt.Errorf("open AGY state database: %w", err)
+		return restoreKeyringOnError(fmt.Errorf("open AGY state database: %w", err))
 	}
 	defer db.Close()
 
 	tx, err := db.Begin()
 	if err != nil {
-		return fmt.Errorf("begin AGY state transaction: %w", err)
+		return restoreKeyringOnError(fmt.Errorf("begin AGY state transaction: %w", err))
 	}
-	committed := false
+	txDone := false
 	defer func() {
-		if !committed {
-			_ = tx.Rollback()
+		if txDone {
+			return
 		}
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			retErr = errors.Join(retErr, fmt.Errorf("rollback AGY state transaction: %w", rollbackErr))
+		}
+		txDone = true
 	}()
+	rollbackAndRestore := func(cause error) error {
+		rollbackErr := tx.Rollback()
+		txDone = true
+		if rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			cause = errors.Join(cause, fmt.Errorf("rollback AGY state transaction: %w", rollbackErr))
+		}
+		return restoreKeyringOnError(cause)
+	}
 
 	if err := validateItemTable(tx); err != nil {
-		return err
+		return rollbackAndRestore(err)
 	}
-	if err := applyAccountTx(tx, account); err != nil {
-		return err
+	if err := applyAccountTx(tx, normalizedAccount); err != nil {
+		return rollbackAndRestore(err)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit AGY state transaction: %w", err)
+		txDone = true
+		return restoreKeyringOnError(fmt.Errorf("commit AGY state transaction: %w", err))
 	}
-	committed = true
+	txDone = true
 	return nil
+}
+
+func requireAGYKeyring() error {
+	if runtime.GOOS != "linux" {
+		return ErrAGYKeyringUnsupported
+	}
+	return nil
+}
+
+type agyKeyringState struct {
+	raw      string
+	envelope map[string]json.RawMessage
+	exists   bool
+}
+
+func loadAGYKeyringState() (agyKeyringState, error) {
+	raw, err := agyKeyring.Get(agyKeyringService, agyKeyringUser)
+	if errors.Is(err, keyring.ErrNotFound) {
+		return agyKeyringState{}, nil
+	}
+	if err != nil {
+		return agyKeyringState{}, fmt.Errorf("load AGY keyring credential: %w", err)
+	}
+	envelope, err := decodeAGYKeyringEnvelope(raw)
+	if err != nil {
+		return agyKeyringState{}, err
+	}
+	return agyKeyringState{raw: raw, envelope: envelope, exists: true}, nil
+}
+
+func restoreAGYKeyring(state agyKeyringState) error {
+	if state.exists {
+		return agyKeyring.Set(agyKeyringService, agyKeyringUser, state.raw)
+	}
+	err := agyKeyring.Delete(agyKeyringService, agyKeyringUser)
+	if errors.Is(err, keyring.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+func decodeAGYKeyringEnvelope(raw string) (map[string]json.RawMessage, error) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
+		return nil, fmt.Errorf("decode AGY keyring credential: %w", err)
+	}
+	if envelope == nil {
+		return nil, errors.New("decode AGY keyring credential: object required")
+	}
+	tokenRaw, ok := envelope["token"]
+	if !ok {
+		return nil, errors.New("decode AGY keyring credential: token object missing")
+	}
+	var token map[string]json.RawMessage
+	if err := json.Unmarshal(tokenRaw, &token); err != nil || token == nil {
+		if err == nil {
+			err = errors.New("object required")
+		}
+		return nil, fmt.Errorf("decode AGY keyring token: %w", err)
+	}
+	return envelope, nil
+}
+
+func keyringCredential(envelope map[string]json.RawMessage) (*AGYCredential, error) {
+	authMethod, err := rawJSONString(envelope["auth_method"])
+	if err != nil {
+		return nil, fmt.Errorf("decode AGY keyring auth method: %w", err)
+	}
+	if authMethod != agyKeyringAuthMethod {
+		return nil, fmt.Errorf("decode AGY keyring auth method: expected %q", agyKeyringAuthMethod)
+	}
+
+	var token map[string]json.RawMessage
+	if err := json.Unmarshal(envelope["token"], &token); err != nil || token == nil {
+		if err == nil {
+			err = errors.New("object required")
+		}
+		return nil, fmt.Errorf("decode AGY keyring token: %w", err)
+	}
+	access, err := rawJSONString(token["access_token"])
+	if err != nil {
+		return nil, fmt.Errorf("decode AGY keyring access token: %w", err)
+	}
+	refresh, err := rawJSONString(token["refresh_token"])
+	if err != nil {
+		return nil, fmt.Errorf("decode AGY keyring refresh token: %w", err)
+	}
+	tokenType, err := rawJSONString(token["token_type"])
+	if err != nil {
+		return nil, fmt.Errorf("decode AGY keyring token type: %w", err)
+	}
+	if tokenType != "Bearer" {
+		return nil, fmt.Errorf("decode AGY keyring token type: expected Bearer")
+	}
+	expiry, err := rawJSONString(token["expiry"])
+	if err != nil {
+		return nil, fmt.Errorf("decode AGY keyring expiry: %w", err)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, expiry); err != nil {
+		return nil, fmt.Errorf("decode AGY keyring expiry: valid RFC3339 required: %w", err)
+	}
+	return &AGYCredential{
+		AccessToken:  access,
+		RefreshToken: refresh,
+		TokenType:    tokenType,
+		Expired:      expiry,
+	}, nil
+}
+
+func rawJSONString(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 {
+		return "", nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", err
+	}
+	return value, nil
+}
+
+func nativeAGYExpiry(account *TokenFile) (string, error) {
+	if account == nil {
+		return "", errors.New("canonical account is nil")
+	}
+	expiry := strings.TrimSpace(account.Expired)
+	if expiry != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, expiry)
+		if err == nil {
+			return parsed.UTC().Format(time.RFC3339Nano), nil
+		}
+	}
+	if account.ExpiresIn > 0 {
+		return time.Now().UTC().Add(time.Duration(account.ExpiresIn) * time.Second).Format(time.RFC3339Nano), nil
+	}
+	if strings.TrimSpace(account.RefreshToken) != "" {
+		return "1970-01-01T00:00:00Z", nil
+	}
+	return "", errors.New("canonical account expiry requires valid Expired, positive ExpiresIn, or refresh token")
+}
+
+func updatedAGYKeyringSecret(old agyKeyringState, account *TokenFile) (string, error) {
+	envelope := make(map[string]json.RawMessage)
+	if old.exists {
+		for key, value := range old.envelope {
+			envelope[key] = append(json.RawMessage(nil), value...)
+		}
+	}
+	authMethod, err := json.Marshal(agyKeyringAuthMethod)
+	if err != nil {
+		return "", fmt.Errorf("encode AGY keyring auth method: %w", err)
+	}
+	envelope["auth_method"] = authMethod
+
+	token := make(map[string]json.RawMessage)
+	if old.exists {
+		var oldToken map[string]json.RawMessage
+		if err := json.Unmarshal(envelope["token"], &oldToken); err != nil || oldToken == nil {
+			if err == nil {
+				err = errors.New("object required")
+			}
+			return "", fmt.Errorf("decode AGY keyring token: %w", err)
+		}
+		for key, value := range oldToken {
+			token[key] = append(json.RawMessage(nil), value...)
+		}
+	}
+
+	setJSONString := func(key, value string) error {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		token[key] = encoded
+		return nil
+	}
+	if err := setJSONString("access_token", account.AccessToken); err != nil {
+		return "", fmt.Errorf("encode AGY keyring access token: %w", err)
+	}
+	if err := setJSONString("refresh_token", account.RefreshToken); err != nil {
+		return "", fmt.Errorf("encode AGY keyring refresh token: %w", err)
+	}
+	if err := setJSONString("token_type", "Bearer"); err != nil {
+		return "", fmt.Errorf("encode AGY keyring token type: %w", err)
+	}
+	expiry, err := nativeAGYExpiry(account)
+	if err != nil {
+		return "", fmt.Errorf("encode AGY keyring expiry: %w", err)
+	}
+	if err := setJSONString("expiry", expiry); err != nil {
+		return "", fmt.Errorf("encode AGY keyring expiry: %w", err)
+	}
+	encodedToken, err := json.Marshal(token)
+	if err != nil {
+		return "", fmt.Errorf("encode AGY keyring token: %w", err)
+	}
+	envelope["token"] = encodedToken
+	encodedEnvelope, err := json.Marshal(envelope)
+	if err != nil {
+		return "", fmt.Errorf("encode AGY keyring credential: %w", err)
+	}
+	return string(encodedEnvelope), nil
+}
+
+func sameAGYToken(left, right *AGYCredential) bool {
+	if left == nil || right == nil ||
+		left.AccessToken != right.AccessToken ||
+		left.RefreshToken != right.RefreshToken ||
+		left.TokenType != "Bearer" ||
+		right.TokenType != "Bearer" {
+		return false
+	}
+	leftExpiry, err := time.Parse(time.RFC3339Nano, left.Expired)
+	if err != nil {
+		return false
+	}
+	rightExpiry, err := time.Parse(time.RFC3339Nano, right.Expired)
+	if err != nil {
+		return false
+	}
+	return leftExpiry.Equal(rightExpiry)
 }
 
 func validateCanonicalAccount(account *TokenFile) error {
@@ -198,6 +533,16 @@ func validateCanonicalAccount(account *TokenFile) error {
 		return errors.New("canonical account access token is empty")
 	}
 	return nil
+}
+func normalizeAGYAccount(account *TokenFile) (*TokenFile, error) {
+	normalized := *account
+	normalized.Type = "Bearer"
+	expiry, err := nativeAGYExpiry(&normalized)
+	if err != nil {
+		return nil, fmt.Errorf("normalize AGY account expiry: %w", err)
+	}
+	normalized.Expired = expiry
+	return &normalized, nil
 }
 
 // RefreshAGYAccountIfActive updates native AGY credentials only when they
@@ -237,21 +582,6 @@ func RefreshAGYAccountIfActiveAt(path string, account *TokenFile) (bool, error) 
 		return false, err
 	}
 	return true, nil
-}
-
-func agyDBHasNonEmptyOAuthToken(path string) bool {
-	db, err := openAGYDB(path)
-	if err != nil {
-		return false
-	}
-	defer db.Close()
-
-	var raw any
-	if err := db.QueryRow(`SELECT value FROM ItemTable WHERE key = ?`, agyOAuthTokenItemKey).Scan(&raw); err != nil {
-		return false
-	}
-	value, err := itemValueString(raw)
-	return err == nil && strings.TrimSpace(value) != ""
 }
 
 func openAGYDB(path string) (*sql.DB, error) {
@@ -684,11 +1014,7 @@ func updateRow(row []byte, account *TokenFile) ([]byte, error) {
 func newOAuthTokenInfo(account *TokenFile) ([]byte, error) {
 	parts := make([]wireField, 0, 4)
 	parts = append(parts, wireField{number: 1, typ: protowire.BytesType, raw: appendStringField(nil, 1, account.AccessToken)})
-	tokenType := account.Type
-	if tokenType == "" {
-		tokenType = "Bearer"
-	}
-	parts = append(parts, wireField{number: 2, typ: protowire.BytesType, raw: appendStringField(nil, 2, tokenType)})
+	parts = append(parts, wireField{number: 2, typ: protowire.BytesType, raw: appendStringField(nil, 2, "Bearer")})
 	if account.RefreshToken != "" {
 		parts = append(parts, wireField{number: 3, typ: protowire.BytesType, raw: appendStringField(nil, 3, account.RefreshToken)})
 	}
@@ -708,13 +1034,18 @@ func refreshOAuthTokenInfo(info []byte, account *TokenFile) ([]byte, error) {
 		return nil, fmt.Errorf("decode OAuthTokenInfo protobuf: %w", err)
 	}
 	parts = replaceStringField(parts, 1, account.AccessToken)
-	tokenType := account.Type
-	if tokenType == "" {
-		tokenType = "Bearer"
-	}
-	parts = replaceStringField(parts, 2, tokenType)
+	parts = replaceStringField(parts, 2, "Bearer")
 	if account.RefreshToken != "" {
 		parts = replaceStringField(parts, 3, account.RefreshToken)
+	} else {
+		kept := parts[:0]
+		for _, part := range parts {
+			if part.number == 3 && part.typ == protowire.BytesType {
+				continue
+			}
+			kept = append(kept, part)
+		}
+		parts = kept
 	}
 	if expiry, ok := selectedExpiry(account.Expired); ok {
 		var replaced bool

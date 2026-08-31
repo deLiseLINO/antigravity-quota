@@ -145,7 +145,7 @@ func ApplyAccountToTargets(account *TokenFile, targets []HarnessTarget) []Harnes
 			}
 			result.Err = err
 			if err == nil {
-				result.Warning = "Restart Antigravity to load the selected account."
+				result.Warning = AGYApplyReopenWarning
 			}
 		case HarnessTargetOMP:
 			result.Path = OMPAgentDBPath()

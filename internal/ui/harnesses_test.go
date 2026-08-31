@@ -8,9 +8,28 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/zalando/go-keyring"
 
 	"github.com/deLiseLINO/antigravity-quota/internal/config"
 )
+
+type emptyAGYKeyring struct{}
+
+func (emptyAGYKeyring) Get(string, string) (string, error) {
+	return "", keyring.ErrNotFound
+}
+
+func (emptyAGYKeyring) Set(string, string, string) error {
+	return nil
+}
+
+func (emptyAGYKeyring) Delete(string, string) error {
+	return keyring.ErrNotFound
+}
+
+func init() {
+	config.SetAGYKeyringForTesting(emptyAGYKeyring{})
+}
 
 func TestHarnessSelectionDefaultsAvailableAndNumericToggles(t *testing.T) {
 	home := t.TempDir()
@@ -111,8 +130,8 @@ func TestHarnessSelectionWarningsAndApplyLoadingState(t *testing.T) {
 		t.Fatal("expected selector to transition to confirmation modal")
 	}
 	confirm := ansi.Strip(got.renderHarnessApplyConfirmModal())
-	if !strings.Contains(confirm, "AGY replaces the native Antigravity profile credential") {
-		t.Fatalf("missing AGY warning in confirmation:\n%s", confirm)
+	if !strings.Contains(confirm, "Close Antigravity before applying.") || strings.Contains(confirm, "Reopen Antigravity after success.") || !strings.Contains(confirm, "Native AGY apply currently requires Linux Secret Service.") {
+		t.Fatalf("missing AGY close/platform warnings in confirmation:\n%s", confirm)
 	}
 	if !strings.Contains(confirm, "OMP replaces other google-antigravity rows") {
 		t.Fatalf("missing OMP warning in confirmation:\n%s", confirm)
@@ -163,8 +182,8 @@ func TestApplyAccountToTargetsCommandReportsErrorsAndPersistsPreference(t *testi
 	}
 }
 
-func TestHarnessApplySummaryRendersAGYRestartWarningWithoutError(t *testing.T) {
-	const warning = "Restart Antigravity to load the selected account."
+func TestHarnessApplySummaryRendersAGYCloseReopenWarningWithoutError(t *testing.T) {
+	const warning = config.AGYApplyReopenWarning
 	summary, err := harnessApplySummary([]config.HarnessApplyResult{
 		{Target: config.HarnessTargetAGY, Warning: warning},
 		{Target: config.HarnessTargetOMP},
@@ -173,7 +192,7 @@ func TestHarnessApplySummaryRendersAGYRestartWarningWithoutError(t *testing.T) {
 		t.Fatalf("harnessApplySummary() error = %v", err)
 	}
 	if !strings.Contains(ansi.Strip(summary), "! "+warning) {
-		t.Fatalf("summary omitted restart warning: %q", ansi.Strip(summary))
+		t.Fatalf("summary omitted reopen warning: %q", ansi.Strip(summary))
 	}
 	if !strings.Contains(summary, HarnessTargetWarningStyle.Render("! "+warning)) {
 		t.Fatalf("summary did not use harness warning style: %q", summary)

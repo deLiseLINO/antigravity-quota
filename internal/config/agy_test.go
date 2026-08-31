@@ -9,13 +9,109 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/zalando/go-keyring"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-func TestResolveAGYStateDBUsesFirstExistingTokenDatabase(t *testing.T) {
+type memoryAGYKeyring struct {
+	secret    string
+	exists    bool
+	getErr    error
+	setErr    error
+	deleteErr error
+	setCalls  int
+}
+
+func (m *memoryAGYKeyring) Get(service, user string) (string, error) {
+	if service != agyKeyringService || user != agyKeyringUser {
+		return "", errors.New("unexpected keyring coordinates")
+	}
+	if m.getErr != nil {
+		return "", m.getErr
+	}
+	if !m.exists {
+		return "", keyring.ErrNotFound
+	}
+	return m.secret, nil
+}
+
+func (m *memoryAGYKeyring) Set(service, user, secret string) error {
+	if service != agyKeyringService || user != agyKeyringUser {
+		return errors.New("unexpected keyring coordinates")
+	}
+	m.setCalls++
+	if m.setErr != nil {
+		return m.setErr
+	}
+	m.secret = secret
+	m.exists = true
+	return nil
+}
+
+func (m *memoryAGYKeyring) Delete(service, user string) error {
+	if service != agyKeyringService || user != agyKeyringUser {
+		return errors.New("unexpected keyring coordinates")
+	}
+	if m.deleteErr != nil {
+		return m.deleteErr
+	}
+	if !m.exists {
+		return keyring.ErrNotFound
+	}
+	m.secret = ""
+	m.exists = false
+	return nil
+}
+
+var testAGYKeyring = &memoryAGYKeyring{}
+
+func init() {
+	agyKeyring = testAGYKeyring
+}
+
+func resetAGYKeyring() {
+	*testAGYKeyring = memoryAGYKeyring{}
+}
+func seedAGYKeyringFromFixture(t *testing.T, items map[string]string) {
+	t.Helper()
+	resetAGYKeyring()
+	account := &TokenFile{
+		AccessToken:  "fixture-access",
+		RefreshToken: "fixture-refresh",
+		Expired:      "2030-01-02T03:04:05Z",
+		Type:         "Bearer",
+	}
+	if encoded := items[agyOAuthTokenItemKey]; encoded != "" {
+		if topic, err := decodeBase64(encoded, "fixture Topic"); err == nil {
+			if infoEncoded, found, err := findOAuthTokenInfo(topic); err == nil && found {
+				if info, err := decodeOAuthTokenInfo(infoEncoded); err == nil {
+					account.AccessToken = info.accessToken
+					account.RefreshToken = info.refreshToken
+					account.Expired = info.expired
+					account.Type = info.tokenType
+				}
+			}
+		}
+	}
+	if strings.TrimSpace(account.Expired) == "" && account.ExpiresIn <= 0 && strings.TrimSpace(account.RefreshToken) == "" {
+		account.Expired = "1970-01-01T00:00:00Z"
+	}
+	secret, err := updatedAGYKeyringSecret(agyKeyringState{}, account)
+	if err != nil {
+		t.Fatalf("seed fixture keyring: %v", err)
+	}
+	testAGYKeyring.secret = secret
+	testAGYKeyring.exists = true
+}
+func agyFixturePath(home, profile string) string {
+	return filepath.Join(home, ".config", profile, "User", "globalStorage", "state.vscdb")
+}
+
+func TestResolveAGYStateDBUsesFirstExistingDatabaseWithoutReadingToken(t *testing.T) {
 	home := t.TempDir()
 	first := agyFixturePath(home, "Antigravity")
 	second := agyFixturePath(home, "Antigravity IDE")
@@ -26,8 +122,8 @@ func TestResolveAGYStateDBUsesFirstExistingTokenDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveAGYStateDBFor() error = %v", err)
 	}
-	if got != second {
-		t.Fatalf("resolved path = %q, want %q", got, second)
+	if got != first {
+		t.Fatalf("resolved path = %q, want %q", got, first)
 	}
 
 	if err := os.Remove(second); err != nil {
@@ -88,7 +184,7 @@ func TestResolveAGYStateDBPlatformBasesAndOverride(t *testing.T) {
 func TestLoadAGYCredentialSelectsSentinelByKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.vscdb")
 	decoyInfo := oauthInfoFixture(t, "decoy-access", "decoy-refresh", "", false)
-	targetInfo := oauthInfoFixture(t, "target-access", "target-refresh", "", false)
+	targetInfo := oauthInfoFixture(t, "target-access", "target-refresh", "1970-01-01T00:00:00Z", false)
 	topic := topicEntryFixture("not-the-sentinel", rowFixture(decoyInfo, 1, nil), nil)
 	topic = append(topic, topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(targetInfo, 9, nil), nil)...)
 	createAGYFixture(t, path, map[string]string{
@@ -347,7 +443,7 @@ func TestApplyAGYPreservesMatchingUnifiedUserStatusPayload(t *testing.T) {
 	})
 	beforeUserStatus := readAGYItem(t, path, agyUserStatusItemKey)
 
-	if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", Email: " NEW@EXAMPLE.COM "}); err != nil {
+	if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh", Email: " NEW@EXAMPLE.COM "}); err != nil {
 		t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
 	}
 	if got := readAGYItem(t, path, agyUserStatusItemKey); got != beforeUserStatus {
@@ -374,7 +470,7 @@ func TestApplyAGYInvalidatesUnifiedUserStatusWhenIdentityIsUnknown(t *testing.T)
 				agyUserStatusItemKey: base64.StdEncoding.EncodeToString(userStatusTopic),
 			})
 
-			if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", Email: testCase.selectedEmail}); err != nil {
+			if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh", Email: testCase.selectedEmail}); err != nil {
 				t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
 			}
 			updatedTopic, err := decodeBase64(readAGYItem(t, path, agyUserStatusItemKey), "test UserStatus Topic")
@@ -509,7 +605,7 @@ func TestApplyAGYInvalidatesCachesWhenEmailIsUnavailable(t *testing.T) {
 		agyAuthStatusItemKey: `{"name":"Old User","apiKey":"old-api-key","email":"","userStatusProtoBinaryBase64":"old-status","unknown":"keep"}`,
 	})
 
-	if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access"}); err != nil {
+	if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh"}); err != nil {
 		t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
 	}
 
@@ -547,7 +643,7 @@ func TestApplyAGYRejectsMalformedAuthStatusWithoutChangingOAuth(t *testing.T) {
 			beforeTopic := readAGYItem(t, path, agyOAuthTokenItemKey)
 			beforeStatus := readAGYItem(t, path, agyAuthStatusItemKey)
 
-			if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", Email: "new@example.com"}); err == nil {
+			if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh", Email: "new@example.com"}); err == nil {
 				t.Fatal("ApplyAccountToAGYAt() accepted invalid auth status")
 			}
 			if got := readAGYItem(t, path, agyOAuthTokenItemKey); got != beforeTopic {
@@ -560,25 +656,55 @@ func TestApplyAGYRejectsMalformedAuthStatusWithoutChangingOAuth(t *testing.T) {
 	}
 }
 
-func TestApplyAGYPreservesBlankOrMalformedSelectedRefreshAndExpiry(t *testing.T) {
+func TestApplyAGYNormalizesBlankOrMalformedExpiryAndClearsRefresh(t *testing.T) {
 	for _, selectedExpiry := range []string{"", "not-an-rfc3339-time"} {
 		t.Run("expiry="+selectedExpiry, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "state.vscdb")
-			oldExpiry := "2025-02-03T04:05:06Z"
-			oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", oldExpiry, false)
+			oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "2025-02-03T04:05:06Z", false)
 			topic := topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 5, nil), nil)
 			createAGYFixture(t, path, map[string]string{agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topic)})
+			account := &TokenFile{
+				AccessToken:  "new-access",
+				RefreshToken: "",
+				Expired:      selectedExpiry,
+				ExpiresIn:    3600,
+				Type:         "antigravity",
+			}
 
-			account := &TokenFile{AccessToken: "new-access", Type: "", Expired: selectedExpiry}
 			if err := ApplyAccountToAGYAt(path, account); err != nil {
 				t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
 			}
-			credential, err := LoadAGYCredentialAt(path)
-			if err != nil {
-				t.Fatalf("LoadAGYCredentialAt() error = %v", err)
+			if account.Expired != selectedExpiry || account.ExpiresIn != 3600 || account.Type != "antigravity" || account.RefreshToken != "" {
+				t.Fatalf("canonical account was mutated: %#v", account)
 			}
-			if credential.RefreshToken != "old-refresh" || credential.Expired != oldExpiry || credential.TokenType != "Bearer" {
-				t.Fatalf("credential = %+v, want preserved refresh/expiry and Bearer", credential)
+
+			keyringState, err := loadAGYKeyringState()
+			if err != nil {
+				t.Fatalf("load keyring state: %v", err)
+			}
+			keyringCredential, err := keyringCredential(keyringState.envelope)
+			if err != nil {
+				t.Fatalf("decode keyring credential: %v", err)
+			}
+			db := openTestAGYDB(t, path)
+			dbCredential, err := loadAGYCredentialDB(db)
+			if err != nil {
+				t.Fatalf("load DB credential: %v", err)
+			}
+			if keyringCredential.AccessToken != dbCredential.AccessToken ||
+				keyringCredential.RefreshToken != dbCredential.RefreshToken ||
+				keyringCredential.TokenType != dbCredential.TokenType ||
+				keyringCredential.Expired != dbCredential.Expired {
+				t.Fatalf("keyring/DB token mismatch: keyring=%#v db=%#v", keyringCredential, dbCredential)
+			}
+			if keyringCredential.RefreshToken != "" {
+				t.Fatalf("keyring retained stale refresh token %q", keyringCredential.RefreshToken)
+			}
+			if keyringCredential.TokenType != "Bearer" {
+				t.Fatalf("native token type = %q, want Bearer", keyringCredential.TokenType)
+			}
+			if _, err := time.Parse(time.RFC3339Nano, keyringCredential.Expired); err != nil {
+				t.Fatalf("normalized expiry is invalid: %v", err)
 			}
 		})
 	}
@@ -668,16 +794,24 @@ func TestAGYMalformedDataAndMissingDatabaseNeverCreateFiles(t *testing.T) {
 	t.Run("malformed topic base64", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "state.vscdb")
 		createAGYFixture(t, path, map[string]string{agyOAuthTokenItemKey: "%%%"})
-		if _, err := LoadAGYCredentialAt(path); err == nil {
-			t.Fatal("LoadAGYCredentialAt() accepted malformed Topic base64")
+		credential, err := LoadAGYCredentialAt(path)
+		if err != nil {
+			t.Fatalf("LoadAGYCredentialAt() returned DB decode error: %v", err)
+		}
+		if credential == nil || credential.Email != "" {
+			t.Fatalf("LoadAGYCredentialAt() = %+v, want keyring credential without email", credential)
 		}
 	})
 
 	t.Run("malformed topic protobuf", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "state.vscdb")
 		createAGYFixture(t, path, map[string]string{agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString([]byte{0x0a, 0x05, 0x01})})
-		if _, err := LoadAGYCredentialAt(path); err == nil {
-			t.Fatal("LoadAGYCredentialAt() accepted malformed Topic protobuf")
+		credential, err := LoadAGYCredentialAt(path)
+		if err != nil {
+			t.Fatalf("LoadAGYCredentialAt() returned DB decode error: %v", err)
+		}
+		if credential == nil || credential.Email != "" {
+			t.Fatalf("LoadAGYCredentialAt() = %+v, want keyring credential without email", credential)
 		}
 	})
 
@@ -686,21 +820,53 @@ func TestAGYMalformedDataAndMissingDatabaseNeverCreateFiles(t *testing.T) {
 		row := appendStringField(nil, 1, "not-base64")
 		topic := topicEntryFixture(agyOAuthTokenInfoSentinel, row, nil)
 		createAGYFixture(t, path, map[string]string{agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topic)})
-		if _, err := LoadAGYCredentialAt(path); err == nil {
-			t.Fatal("LoadAGYCredentialAt() accepted malformed OAuthTokenInfo base64")
+		credential, err := LoadAGYCredentialAt(path)
+		if err != nil {
+			t.Fatalf("LoadAGYCredentialAt() returned DB decode error: %v", err)
+		}
+		if credential == nil || credential.Email != "" {
+			t.Fatalf("LoadAGYCredentialAt() = %+v, want keyring credential without email", credential)
+		}
+	})
+
+	t.Run("invalid schema is ignored on load", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "state.vscdb")
+		createInvalidAGYFixture(t, path)
+		credential, err := LoadAGYCredentialAt(path)
+		if err != nil {
+			t.Fatalf("LoadAGYCredentialAt() returned DB schema error: %v", err)
+		}
+		if credential == nil || credential.Email != "" {
+			t.Fatalf("LoadAGYCredentialAt() = %+v, want keyring credential without email", credential)
+		}
+	})
+
+	t.Run("unreadable database is ignored on load", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "state.vscdb")
+		if err := os.WriteFile(path, []byte("not a sqlite database"), 0o600); err != nil {
+			t.Fatalf("write corrupt database: %v", err)
+		}
+		setTestKeyringSecret(t, "keyring-access", "keyring-refresh", "2030-01-02T03:04:05Z", false)
+		credential, err := LoadAGYCredentialAt(path)
+		if err != nil {
+			t.Fatalf("LoadAGYCredentialAt() returned DB open error: %v", err)
+		}
+		if credential == nil || credential.Email != "" {
+			t.Fatalf("LoadAGYCredentialAt() = %+v, want keyring credential without email", credential)
 		}
 	})
 
 	t.Run("invalid schema", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "state.vscdb")
 		createInvalidAGYFixture(t, path)
-		err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access"})
+		err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh"})
 		if err == nil {
 			t.Fatal("ApplyAccountToAGYAt() accepted invalid ItemTable schema")
 		}
 	})
 
 	t.Run("missing database", func(t *testing.T) {
+		resetAGYKeyring()
 		path := filepath.Join(t.TempDir(), "missing", "state.vscdb")
 		if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access"}); !errors.Is(err, ErrAGYStateDBNotFound) {
 			t.Fatalf("ApplyAccountToAGYAt() missing path error = %v, want ErrAGYStateDBNotFound", err)
@@ -718,9 +884,370 @@ func TestAGYMalformedDataAndMissingDatabaseNeverCreateFiles(t *testing.T) {
 		}
 	})
 }
+func setTestKeyringSecret(t *testing.T, access, refresh, expiry string, unknown bool) {
+	t.Helper()
+	resetAGYKeyring()
+	account := &TokenFile{
+		AccessToken:  access,
+		RefreshToken: refresh,
+		Expired:      expiry,
+		Type:         "Bearer",
+	}
+	secret, err := updatedAGYKeyringSecret(agyKeyringState{}, account)
+	if err != nil {
+		t.Fatalf("encode test keyring secret: %v", err)
+	}
+	if unknown {
+		var envelope map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(secret), &envelope); err != nil {
+			t.Fatalf("decode test keyring secret: %v", err)
+		}
+		var token map[string]json.RawMessage
+		if err := json.Unmarshal(envelope["token"], &token); err != nil {
+			t.Fatalf("decode test keyring token: %v", err)
+		}
+		token["token_unknown"] = json.RawMessage(`{"keep":true}`)
+		envelope["token_unknown"] = json.RawMessage(`["keep"]`)
+		envelope["auth_method"] = json.RawMessage(`"consumer"`)
+		encodedToken, err := json.Marshal(token)
+		if err != nil {
+			t.Fatalf("encode test keyring token: %v", err)
+		}
+		envelope["token"] = encodedToken
+		encodedEnvelope, err := json.Marshal(envelope)
+		if err != nil {
+			t.Fatalf("encode test keyring envelope: %v", err)
+		}
+		secret = string(encodedEnvelope)
+	}
+	testAGYKeyring.secret = secret
+	testAGYKeyring.exists = true
+}
 
-func agyFixturePath(home, profile string) string {
-	return filepath.Join(home, ".config", profile, "User", "globalStorage", "state.vscdb")
+func TestApplyAGYUpdatesAuthoritativeKeyringAndPreservesEnvelope(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "2025-01-01T00:00:00Z", false)
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 1, nil), nil)),
+		agyAuthStatusItemKey: `{"email":"old@example.com"}`,
+	})
+	setTestKeyringSecret(t, "old-access", "old-refresh", "2025-01-01T00:00:00Z", true)
+
+	if err := ApplyAccountToAGYAt(path, &TokenFile{
+		AccessToken:  "new-access",
+		RefreshToken: "new-refresh",
+		Expired:      "2030-05-06T07:08:09.123456789+03:00",
+		Type:         "Bearer",
+		Email:        "new@example.com",
+	}); err != nil {
+		t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
+	}
+
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(testAGYKeyring.secret), &envelope); err != nil {
+		t.Fatalf("decode updated keyring envelope: %v", err)
+	}
+	if string(envelope["auth_method"]) != `"consumer"` || string(envelope["token_unknown"]) != `["keep"]` {
+		t.Fatalf("keyring envelope unknown fields changed")
+	}
+	var token map[string]json.RawMessage
+	if err := json.Unmarshal(envelope["token"], &token); err != nil {
+		t.Fatalf("decode updated keyring token: %v", err)
+	}
+	if string(token["token_unknown"]) != `{"keep":true}` {
+		t.Fatalf("keyring token unknown field changed")
+	}
+	got, err := keyringCredential(envelope)
+	if err != nil {
+		t.Fatalf("decode updated keyring credential: %v", err)
+	}
+	if got.AccessToken != "new-access" || got.RefreshToken != "new-refresh" || got.Expired != "2030-05-06T04:08:09.123456789Z" {
+		t.Fatalf("updated keyring credential fields do not match normalized selected account")
+	}
+}
+
+func TestApplyAGYCreatesMissingKeyringItemWithNativeEnvelope(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 1, nil), nil)),
+	})
+	resetAGYKeyring()
+
+	if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh", Email: "new@example.com"}); err != nil {
+		t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
+	}
+	if !testAGYKeyring.exists {
+		t.Fatal("missing keyring item was not created")
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(testAGYKeyring.secret), &envelope); err != nil {
+		t.Fatalf("decode created keyring envelope: %v", err)
+	}
+	if string(envelope["auth_method"]) != `"consumer"` {
+		t.Fatalf("created auth_method = %s, want consumer", envelope["auth_method"])
+	}
+	credential, err := keyringCredential(envelope)
+	if err != nil {
+		t.Fatalf("decode created keyring credential: %v", err)
+	}
+	if credential.AccessToken != "new-access" || credential.RefreshToken != "new-refresh" || credential.TokenType != "Bearer" {
+		t.Fatal("created keyring item does not contain selected token")
+	}
+}
+
+func TestApplyAGYKeyringSetFailureLeavesDatabaseUntouched(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 1, nil), nil)),
+	})
+	before := readAGYItem(t, path, agyOAuthTokenItemKey)
+	testAGYKeyring.setErr = errors.New("injected keyring set failure")
+
+	err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh"})
+	if err == nil || strings.Contains(err.Error(), "new-access") || strings.Contains(err.Error(), "new-refresh") {
+		t.Fatalf("set failure error = %v; want non-secret error", err)
+	}
+	if got := readAGYItem(t, path, agyOAuthTokenItemKey); got != before {
+		t.Fatal("keyring set failure changed database")
+	}
+}
+
+func TestApplyAGYDatabaseFailureRestoresExistingKeyring(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 1, nil), nil)),
+		agyUserStatusItemKey: base64.StdEncoding.EncodeToString([]byte{0x0a}),
+	})
+	setTestKeyringSecret(t, "old-access", "old-refresh", "", false)
+	before := testAGYKeyring.secret
+
+	if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh"}); err == nil {
+		t.Fatal("database failure was accepted")
+	}
+	if !testAGYKeyring.exists || testAGYKeyring.secret != before {
+		t.Fatal("database failure did not restore existing keyring item")
+	}
+}
+
+func TestApplyAGYDatabaseFailureDeletesNewKeyring(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey: "%%%",
+	})
+	resetAGYKeyring()
+
+	if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh"}); err == nil {
+		t.Fatal("database failure was accepted")
+	}
+	if testAGYKeyring.exists {
+		t.Fatal("database failure left newly-created keyring item")
+	}
+}
+
+func TestLoadAGYCredentialUsesKeyringOverStaleSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 1, nil), nil)),
+		agyAuthStatusItemKey: `{"email":"old@example.com"}`,
+	})
+	setTestKeyringSecret(t, "new-access", "new-refresh", "", false)
+
+	credential, err := LoadAGYCredentialAt(path)
+	if err != nil {
+		t.Fatalf("LoadAGYCredentialAt() error = %v", err)
+	}
+	if credential == nil || credential.AccessToken != "new-access" || credential.RefreshToken != "new-refresh" || credential.Email != "" {
+		t.Fatal("stale DB snapshot overrode authoritative keyring credential")
+	}
+	available, err := HasExistingAGYAuth()
+	if err != nil {
+		t.Fatalf("HasExistingAGYAuth() error = %v", err)
+	}
+	if !available {
+		t.Fatal("authoritative keyring credential was not reported as available")
+	}
+}
+func TestLoadAGYCredentialRequiresExactSnapshotMetadata(t *testing.T) {
+	const keyringExpiry = "2025-01-01T00:00:00Z"
+	for _, testCase := range []struct {
+		name      string
+		dbType    string
+		dbExpiry  string
+		wantEmail bool
+	}{
+		{name: "stale type", dbType: "antigravity", dbExpiry: keyringExpiry},
+		{name: "stale expiry", dbType: "Bearer", dbExpiry: "2025-01-02T00:00:00Z"},
+		{name: "equivalent expiry instant", dbType: "Bearer", dbExpiry: "2025-01-01T03:00:00+03:00", wantEmail: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.vscdb")
+			info := oauthInfoFixtureWithType(t, "same-access", "same-refresh", testCase.dbExpiry, false, testCase.dbType)
+			topic := topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(info, 1, nil), nil)
+			createAGYFixture(t, path, map[string]string{
+				agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topic),
+				agyAuthStatusItemKey: `{"email":"snapshot@example.com"}`,
+			})
+			setTestKeyringSecret(t, "same-access", "same-refresh", keyringExpiry, false)
+
+			credential, err := LoadAGYCredentialAt(path)
+			if err != nil {
+				t.Fatalf("LoadAGYCredentialAt() error = %v", err)
+			}
+			if credential == nil {
+				t.Fatal("LoadAGYCredentialAt() returned nil credential")
+			}
+			if got := credential.Email != ""; got != testCase.wantEmail {
+				t.Fatalf("snapshot email present = %v, want %v", got, testCase.wantEmail)
+			}
+		})
+	}
+}
+func TestLoadAGYCredentialRejectsMalformedKeyringMetadata(t *testing.T) {
+	const validToken = `{"access_token":"keyring-access","refresh_token":"keyring-refresh","token_type":"Bearer","expiry":"2030-01-02T03:04:05Z"}`
+	for _, testCase := range []struct {
+		name     string
+		envelope string
+	}{
+		{name: "wrong auth method", envelope: `{"auth_method":"cloudcode","token":` + validToken + `}`},
+		{name: "wrong token type", envelope: `{"auth_method":"consumer","token":{"access_token":"keyring-access","refresh_token":"keyring-refresh","token_type":"antigravity","expiry":"2030-01-02T03:04:05Z"}}`},
+		{name: "invalid expiry", envelope: `{"auth_method":"consumer","token":{"access_token":"keyring-access","refresh_token":"keyring-refresh","token_type":"Bearer","expiry":"not-rfc3339"}}`},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			resetAGYKeyring()
+			testAGYKeyring.secret = testCase.envelope
+			testAGYKeyring.exists = true
+			credential, err := LoadAGYCredentialAt(filepath.Join(t.TempDir(), "missing.vscdb"))
+			if err == nil || credential != nil {
+				t.Fatalf("LoadAGYCredentialAt() = %+v, %v; want malformed keyring error", credential, err)
+			}
+		})
+	}
+}
+
+func TestApplyAGYRepairsMalformedKeyringMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "2025-01-01T00:00:00Z", false)
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 1, nil), nil)),
+	})
+	testAGYKeyring.secret = `{"auth_method":"cloudcode","envelope_unknown":{"keep":true},"token":{"access_token":"old-access","refresh_token":"old-refresh","token_type":"antigravity","expiry":"not-rfc3339","token_unknown":{"keep":true}}}`
+	testAGYKeyring.exists = true
+
+	if err := ApplyAccountToAGYAt(path, &TokenFile{
+		AccessToken:  "new-access",
+		RefreshToken: "new-refresh",
+		Expired:      "2030-01-02T03:04:05Z",
+		Type:         "antigravity",
+	}); err != nil {
+		t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
+	}
+	credential, err := LoadAGYCredentialAt(path)
+	if err != nil {
+		t.Fatalf("LoadAGYCredentialAt() error after repair = %v", err)
+	}
+	if credential == nil || credential.TokenType != "Bearer" || credential.Expired != "2030-01-02T03:04:05Z" {
+		t.Fatalf("repaired credential = %+v", credential)
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(testAGYKeyring.secret), &envelope); err != nil {
+		t.Fatalf("decode repaired envelope: %v", err)
+	}
+	if string(envelope["auth_method"]) != `"consumer"` || string(envelope["envelope_unknown"]) != `{"keep":true}` {
+		t.Fatalf("repaired envelope = %s", testAGYKeyring.secret)
+	}
+	var token map[string]json.RawMessage
+	if err := json.Unmarshal(envelope["token"], &token); err != nil {
+		t.Fatalf("decode repaired token: %v", err)
+	}
+	if string(token["token_unknown"]) != `{"keep":true}` {
+		t.Fatalf("repaired token unknown field = %s", token["token_unknown"])
+	}
+}
+
+func TestNativeAGYWritersForceBearerAndValidExpiry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 1, nil), nil)),
+	})
+	setTestKeyringSecret(t, "old-access", "old-refresh", "2030-01-01T00:00:00Z", false)
+
+	if err := ApplyAccountToAGYAt(path, &TokenFile{
+		AccessToken:  "new-access",
+		RefreshToken: "new-refresh",
+		Expired:      "2030-01-02T03:04:05.123456789+03:00",
+		Type:         "antigravity",
+	}); err != nil {
+		t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
+	}
+
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(testAGYKeyring.secret), &envelope); err != nil {
+		t.Fatalf("decode keyring envelope: %v", err)
+	}
+	keyringCredential, err := keyringCredential(envelope)
+	if err != nil {
+		t.Fatalf("decode keyring credential: %v", err)
+	}
+	if keyringCredential.TokenType != "Bearer" {
+		t.Fatalf("keyring token type = %q, want Bearer", keyringCredential.TokenType)
+	}
+	if keyringCredential.Expired != "2030-01-02T00:04:05.123456789Z" {
+		t.Fatalf("keyring expiry = %q, want normalized UTC expiry", keyringCredential.Expired)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, keyringCredential.Expired); err != nil {
+		t.Fatalf("keyring expiry is invalid: %v", err)
+	}
+
+	db := openTestAGYDB(t, path)
+	dbCredential, err := loadAGYCredentialDB(db)
+	if err != nil {
+		t.Fatalf("load DB credential: %v", err)
+	}
+	if dbCredential.TokenType != "Bearer" {
+		t.Fatalf("DB token type = %q, want Bearer", dbCredential.TokenType)
+	}
+	if keyringCredential.AccessToken != dbCredential.AccessToken ||
+		keyringCredential.RefreshToken != dbCredential.RefreshToken ||
+		keyringCredential.TokenType != dbCredential.TokenType ||
+		keyringCredential.Expired != dbCredential.Expired {
+		t.Fatalf("keyring/DB token mismatch: keyring=%#v db=%#v", keyringCredential, dbCredential)
+	}
+}
+
+func TestNativeAGYExpiryFallbacks(t *testing.T) {
+	if got, err := nativeAGYExpiry(&TokenFile{Expired: "2030-01-02T03:04:05.123456789+03:00"}); err != nil || got != "2030-01-02T00:04:05.123456789Z" {
+		t.Fatalf("valid Expired fallback = %q, %v", got, err)
+	}
+	before := time.Now().UTC().Add(3599 * time.Second)
+	got, err := nativeAGYExpiry(&TokenFile{ExpiresIn: 3600})
+	if err != nil {
+		t.Fatalf("ExpiresIn fallback error = %v", err)
+	}
+	expiry, err := time.Parse(time.RFC3339Nano, got)
+	if err != nil || expiry.Before(before) {
+		t.Fatalf("ExpiresIn fallback = %q, %v", got, err)
+	}
+	if got, err := nativeAGYExpiry(&TokenFile{RefreshToken: "refresh"}); err != nil || got != "1970-01-01T00:00:00Z" {
+		t.Fatalf("refresh-only fallback = %q, %v", got, err)
+	}
+	if _, err := nativeAGYExpiry(&TokenFile{}); err == nil {
+		t.Fatal("missing expiry and refresh token was accepted")
+	}
+}
+
+func openTestAGYDB(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := openAGYDB(path)
+	if err != nil {
+		t.Fatalf("open AGY DB: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
 }
 
 func createAGYFixture(t *testing.T, path string, items map[string]string) {
@@ -745,6 +1272,7 @@ func createAGYFixture(t *testing.T, path string, items map[string]string) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close fixture database: %v", err)
 	}
+	seedAGYKeyringFromFixture(t, items)
 }
 
 func createInvalidAGYFixture(t *testing.T, path string) {
@@ -763,6 +1291,7 @@ func createInvalidAGYFixture(t *testing.T, path string) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close invalid fixture database: %v", err)
 	}
+	seedAGYKeyringFromFixture(t, nil)
 }
 
 func openFixtureDB(path string) (*sql.DB, error) {
@@ -856,11 +1385,20 @@ func oauthInfoFixture(t *testing.T, access, refresh, expiry string, gcp bool) []
 	}
 	return oauthInfoFixtureWithTimestamp(access, refresh, timestamp, gcp, nil)
 }
+func oauthInfoFixtureWithType(t *testing.T, access, refresh, expiry string, gcp bool, tokenType string) []byte {
+	t.Helper()
+	info := oauthInfoFixture(t, access, refresh, expiry, gcp)
+	parts, err := parseWireMessage(info)
+	if err != nil {
+		t.Fatalf("parse OAuthTokenInfo fixture: %v", err)
+	}
+	return marshalWireMessage(replaceStringField(parts, 2, tokenType))
+}
 
 func oauthInfoFixtureWithTimestamp(access, refresh string, timestamp []byte, gcp bool, unknown []byte) []byte {
 	var info []byte
 	info = appendStringField(info, 1, access)
-	info = appendStringField(info, 2, "OldType")
+	info = appendStringField(info, 2, "Bearer")
 	if refresh != "" {
 		info = appendStringField(info, 3, refresh)
 	}

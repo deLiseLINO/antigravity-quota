@@ -11,7 +11,7 @@ A TUI for monitoring Antigravity account quotas written in Go using [Bubble Tea]
 - Grouped quota view (quota-summary buckets) and flat all-models list
 - OAuth authentication via browser, including in-TUI add-account flow
 - Configurable auto-refresh: the active account refreshes on a short interval, the rest on a longer background interval
-- Canonical `.cli-proxy-api` accounts can be applied to native Antigravity (AGY) and the Oh My Pi (OMP) account pool
+- Canonical `.cli-proxy-api` accounts can be applied to native Antigravity (AGY) on Linux with Secret Service and to the Oh My Pi (OMP) account pool
 - Native/OMP account badges (`A` / `O`) show where each canonical account is active
 - Update checker with in-TUI upgrade prompt (`brew` / `go install`)
 
@@ -60,8 +60,14 @@ On first launch press `n` to add an account — browser will open for Google OAu
 - `q` / `Ctrl+C` — quit
 
 The harness selector keeps unavailable targets visible and dimmed so a saved
-preference can be confirmed later when that harness is installed. Applying to
-AGY replaces the native Antigravity profile credential. A successful AGY apply
-updates the native profile atomically and requires restarting Antigravity to
-load the selected account; applying to OMP replaces other `google-antigravity`
+preference can be confirmed later when that harness is installed. Native AGY
+apply currently requires Linux Secret Service; other platforms report an
+unsupported-target error rather than writing an unverified credential format.
+Before applying to AGY, close Antigravity so its language server cannot
+overwrite the native keyring while AGQ is writing. AGY updates the native
+Secret Service credential (`service=gemini`, `username=antigravity`) and the
+state.vscdb snapshot as a coordinated update; reported database failures roll
+back the transaction and restore the prior keyring item. AGQ never reports a
+SQLite-only AGY success. After a successful apply, reopen Antigravity to load
+the selected account. Applying to OMP replaces other `google-antigravity`
 rows until the pool is restored with `p`.

@@ -397,11 +397,11 @@ func (m Model) renderHarnessApplyConfirmModal() string {
 			label := harnessTargetLabelStyle(target, true, available).Render(labelText)
 			lines = append(lines, HarnessTargetSelectedMarkStyle.Render("[x]")+" "+label)
 		}
-		lines = append(lines, "")
 		for _, target := range selected {
 			switch target {
 			case config.HarnessTargetAGY:
-				lines = append(lines, HarnessTargetWarningStyle.Render("! AGY replaces the native Antigravity profile credential."))
+				lines = append(lines, HarnessTargetWarningStyle.Render("! "+config.AGYApplyCloseWarning))
+				lines = append(lines, HarnessTargetWarningStyle.Render("! Native AGY apply currently requires Linux Secret Service."))
 			case config.HarnessTargetOMP:
 				lines = append(lines, HarnessTargetWarningStyle.Render("! OMP replaces other google-antigravity rows until pool restore."))
 			}

@@ -21,6 +21,7 @@ func TestSupportedHarnessTargetsOrderAndNormalization(t *testing.T) {
 }
 
 func TestDetectHarnessTargetsAvailability(t *testing.T) {
+	resetAGYKeyring()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	agyPath := filepath.Join(home, "agy-state.vscdb")
@@ -154,8 +155,8 @@ func TestApplyAccountToTargetsReturnsPartialResultsInOrder(t *testing.T) {
 	if results[0].Err != nil {
 		t.Fatalf("AGY apply failed: %v", results[0].Err)
 	}
-	if results[0].Warning != "Restart Antigravity to load the selected account." {
-		t.Fatalf("AGY apply warning = %q, want restart guidance", results[0].Warning)
+	if results[0].Warning != AGYApplyReopenWarning {
+		t.Fatalf("AGY apply warning = %q, want reopen guidance", results[0].Warning)
 	}
 	if results[0].Path != agyPath {
 		t.Fatalf("AGY result path = %q, want %q", results[0].Path, agyPath)
@@ -218,7 +219,7 @@ type harnessOMPFixtureRow struct {
 
 func createHarnessAGYFixture(t *testing.T, path, access, refresh, email string) {
 	t.Helper()
-	info := oauthInfoFixture(t, access, refresh, "", false)
+	info := oauthInfoFixture(t, access, refresh, "1970-01-01T00:00:00Z", false)
 	topic := topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(info, 1, nil), nil)
 	createAGYFixture(t, path, map[string]string{
 		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topic),
