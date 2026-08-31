@@ -147,7 +147,8 @@ func ApplyAccountToAGY(account *TokenFile) error {
 }
 
 // ApplyAccountToAGYAt applies a canonical account to an explicit native state
-// database path. Missing stores are reported and never created.
+// database path. Missing stores are reported and never created. Account-derived
+// auth status caches are invalidated so native Antigravity can refresh them.
 func ApplyAccountToAGYAt(path string, account *TokenFile) error {
 	if err := validateCanonicalAccount(account); err != nil {
 		return err
@@ -425,6 +426,63 @@ func applyAccountTx(tx *sql.Tx, account *TokenFile) error {
 		}
 	} else if _, err := tx.Exec(`INSERT INTO ItemTable (key, value) VALUES (?, ?)`, agyOAuthTokenItemKey, encodedTopic); err != nil {
 		return fmt.Errorf("insert AGY OAuth token: %w", err)
+	}
+	return updateAuthStatusTx(tx, account)
+}
+
+func updateAuthStatusTx(tx *sql.Tx, account *TokenFile) error {
+	value, found, err := readItemValue(tx, agyAuthStatusItemKey)
+	if err != nil {
+		return err
+	}
+	if !found || strings.TrimSpace(value) == "" {
+		return nil
+	}
+
+	var status map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(value), &status); err != nil {
+		return fmt.Errorf("decode AGY auth status JSON: %w", err)
+	}
+	if status == nil {
+		return errors.New("decode AGY auth status JSON: object required")
+	}
+
+	var statusEmail string
+	if raw, ok := status["email"]; ok && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &statusEmail); err != nil {
+			return fmt.Errorf("decode AGY auth status email: %w", err)
+		}
+	}
+	selectedEmail := strings.TrimSpace(account.Email)
+	statusIdentity := normalizeEmail(statusEmail)
+	selectedIdentity := normalizeEmail(selectedEmail)
+	identityChanged := statusIdentity == "" || selectedIdentity == "" || statusIdentity != selectedIdentity
+
+	apiKey, err := json.Marshal(account.AccessToken)
+	if err != nil {
+		return fmt.Errorf("encode AGY auth status api key: %w", err)
+	}
+	email, err := json.Marshal(selectedEmail)
+	if err != nil {
+		return fmt.Errorf("encode AGY auth status email: %w", err)
+	}
+	status["apiKey"] = apiKey
+	status["email"] = email
+	if identityChanged {
+		if _, ok := status["name"]; ok {
+			status["name"] = json.RawMessage(`""`)
+		}
+		if _, ok := status["userStatusProtoBinaryBase64"]; ok {
+			status["userStatusProtoBinaryBase64"] = json.RawMessage(`""`)
+		}
+	}
+
+	updated, err := json.Marshal(status)
+	if err != nil {
+		return fmt.Errorf("encode AGY auth status JSON: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE ItemTable SET value = ? WHERE key = ?`, updated, agyAuthStatusItemKey); err != nil {
+		return fmt.Errorf("update AGY auth status: %w", err)
 	}
 	return nil
 }

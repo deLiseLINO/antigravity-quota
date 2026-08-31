@@ -61,5 +61,7 @@ On first launch press `n` to add an account — browser will open for Google OAu
 
 The harness selector keeps unavailable targets visible and dimmed so a saved
 preference can be confirmed later when that harness is installed. Applying to
-AGY replaces the native Antigravity profile credential; applying to OMP replaces
-other `google-antigravity` rows until the pool is restored with `p`.
+AGY replaces the native Antigravity profile credential. A successful AGY apply
+updates the native profile atomically and requires restarting Antigravity to
+load the selected account; applying to OMP replaces other `google-antigravity`
+rows until the pool is restored with `p`.

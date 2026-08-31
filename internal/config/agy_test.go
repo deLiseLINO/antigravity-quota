@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"os"
@@ -125,23 +126,36 @@ func TestApplyAGYPreservesWireDataAndWritesSelectedFields(t *testing.T) {
 	topic := append(topicUnknown, unrelated...)
 	topic = append(topic, topicEntryFixture(agyOAuthTokenInfoSentinel, oldRow, nil)...)
 	createAGYFixture(t, path, map[string]string{
-		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topic),
-		agyAuthStatusItemKey: `{"email":"keep@example.com","apiKey":"must-not-change"}`,
+		agyOAuthTokenItemKey:   base64.StdEncoding.EncodeToString(topic),
+		agyAuthStatusItemKey:   `{"email":"keep@example.com","apiKey":"must-change","name":"Keep User","userStatusProtoBinaryBase64":"keep-status","unknown":{"keep":true}}`,
+		"unrelated.preference": "keep me",
 	})
-	beforeLegacy := readAGYItem(t, path, agyAuthStatusItemKey)
 	beforeTopicParts, err := parseWireMessage(topic)
 	if err != nil {
 		t.Fatalf("parse fixture topic: %v", err)
 	}
 	beforeUnrelated := beforeTopicParts[1].raw
 
-	account := &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh", Expired: "2030-05-06T07:08:09Z"}
+	account := &TokenFile{AccessToken: "new-access", RefreshToken: "new-refresh", Expired: "2030-05-06T07:08:09Z", Email: "keep@example.com"}
 	if err := ApplyAccountToAGYAt(path, account); err != nil {
 		t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
 	}
 
-	if got := readAGYItem(t, path, agyAuthStatusItemKey); got != beforeLegacy {
-		t.Fatalf("legacy auth status changed: got %q, want %q", got, beforeLegacy)
+	var status map[string]any
+	if err := json.Unmarshal([]byte(readAGYItem(t, path, agyAuthStatusItemKey)), &status); err != nil {
+		t.Fatalf("decode updated auth status: %v", err)
+	}
+	if status["apiKey"] != "new-access" || status["email"] != "keep@example.com" {
+		t.Fatalf("updated auth identity = %#v", status)
+	}
+	if status["name"] != "Keep User" || status["userStatusProtoBinaryBase64"] != "keep-status" {
+		t.Fatalf("same-account derived status changed = %#v", status)
+	}
+	if unknown, ok := status["unknown"].(map[string]any); !ok || unknown["keep"] != true {
+		t.Fatalf("auth status unknown field changed = %#v", status["unknown"])
+	}
+	if got := readAGYItem(t, path, "unrelated.preference"); got != "keep me" {
+		t.Fatalf("unrelated DB row changed: got %q", got)
 	}
 	afterTopic := decodeAGYTopic(t, path)
 	afterParts, err := parseWireMessage(afterTopic)
@@ -206,6 +220,124 @@ func TestApplyAGYPreservesWireDataAndWritesSelectedFields(t *testing.T) {
 	}
 	if credential.AccessToken != "new-access" || credential.RefreshToken != "new-refresh" || credential.TokenType != "Bearer" || credential.Expired != "2030-05-06T07:08:09Z" {
 		t.Fatalf("updated credential = %+v", credential)
+	}
+}
+
+func TestApplyAGYReplacesStaleAuthStatusAndPreservesUnknownFields(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv(agyStateDBEnv, "")
+	path := agyFixturePath(home, "Antigravity")
+	oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+	topic := topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 1, nil), nil)
+	status := `{"name":"Old User","apiKey":"old-api-key","email":"old@example.com","userStatusProtoBinaryBase64":"old-status","unknown":{"keep":true},"unknownNumber":7}`
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey:   base64.StdEncoding.EncodeToString(topic),
+		agyAuthStatusItemKey:   status,
+		"unrelated.preference": "keep me",
+	})
+
+	resolved, err := ResolveAGYStateDBFor(home, "linux", "")
+	if err != nil {
+		t.Fatalf("ResolveAGYStateDBFor() error = %v", err)
+	}
+	if resolved != path {
+		t.Fatalf("resolved AGY path = %q, want active profile %q", resolved, path)
+	}
+
+	if err := ApplyAccountToAGY(&TokenFile{
+		AccessToken:  "new-access",
+		RefreshToken: "new-refresh",
+		Email:        "new@example.com",
+	}); err != nil {
+		t.Fatalf("ApplyAccountToAGY() error = %v", err)
+	}
+
+	var updatedStatus map[string]any
+	if err := json.Unmarshal([]byte(readAGYItem(t, path, agyAuthStatusItemKey)), &updatedStatus); err != nil {
+		t.Fatalf("decode updated auth status: %v", err)
+	}
+	if updatedStatus["apiKey"] != "new-access" || updatedStatus["email"] != "new@example.com" {
+		t.Fatalf("updated auth identity = %#v", updatedStatus)
+	}
+	if updatedStatus["name"] != "" || updatedStatus["userStatusProtoBinaryBase64"] != "" {
+		t.Fatalf("derived auth status caches were not invalidated = %#v", updatedStatus)
+	}
+	if unknown, ok := updatedStatus["unknown"].(map[string]any); !ok || unknown["keep"] != true {
+		t.Fatalf("auth status unknown object changed = %#v", updatedStatus["unknown"])
+	}
+	if updatedStatus["unknownNumber"] != float64(7) {
+		t.Fatalf("auth status unknown number changed = %#v", updatedStatus["unknownNumber"])
+	}
+	if got := readAGYItem(t, path, "unrelated.preference"); got != "keep me" {
+		t.Fatalf("unrelated DB row changed: got %q", got)
+	}
+	credential, err := LoadAGYCredentialAt(path)
+	if err != nil {
+		t.Fatalf("load updated credential: %v", err)
+	}
+	if credential.AccessToken != "new-access" || credential.RefreshToken != "new-refresh" || credential.Email != "new@example.com" {
+		t.Fatalf("updated credential = %+v", credential)
+	}
+}
+
+func TestApplyAGYInvalidatesCachesWhenEmailIsUnavailable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+	topic := topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 1, nil), nil)
+	createAGYFixture(t, path, map[string]string{
+		agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topic),
+		agyAuthStatusItemKey: `{"name":"Old User","apiKey":"old-api-key","email":"","userStatusProtoBinaryBase64":"old-status","unknown":"keep"}`,
+	})
+
+	if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access"}); err != nil {
+		t.Fatalf("ApplyAccountToAGYAt() error = %v", err)
+	}
+
+	var updatedStatus map[string]any
+	if err := json.Unmarshal([]byte(readAGYItem(t, path, agyAuthStatusItemKey)), &updatedStatus); err != nil {
+		t.Fatalf("decode updated auth status: %v", err)
+	}
+	if updatedStatus["apiKey"] != "new-access" || updatedStatus["email"] != "" {
+		t.Fatalf("updated auth identity = %#v", updatedStatus)
+	}
+	if updatedStatus["name"] != "" || updatedStatus["userStatusProtoBinaryBase64"] != "" {
+		t.Fatalf("derived auth status caches were not invalidated = %#v", updatedStatus)
+	}
+	if updatedStatus["unknown"] != "keep" {
+		t.Fatalf("auth status unknown field changed = %#v", updatedStatus["unknown"])
+	}
+}
+
+func TestApplyAGYRejectsMalformedAuthStatusWithoutChangingOAuth(t *testing.T) {
+	for _, testCase := range []struct {
+		name   string
+		status string
+	}{
+		{name: "malformed JSON", status: `{"email":`},
+		{name: "null status", status: `null`},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.vscdb")
+			oldInfo := oauthInfoFixture(t, "old-access", "old-refresh", "", false)
+			topic := topicEntryFixture(agyOAuthTokenInfoSentinel, rowFixture(oldInfo, 1, nil), nil)
+			createAGYFixture(t, path, map[string]string{
+				agyOAuthTokenItemKey: base64.StdEncoding.EncodeToString(topic),
+				agyAuthStatusItemKey: testCase.status,
+			})
+			beforeTopic := readAGYItem(t, path, agyOAuthTokenItemKey)
+			beforeStatus := readAGYItem(t, path, agyAuthStatusItemKey)
+
+			if err := ApplyAccountToAGYAt(path, &TokenFile{AccessToken: "new-access", Email: "new@example.com"}); err == nil {
+				t.Fatal("ApplyAccountToAGYAt() accepted invalid auth status")
+			}
+			if got := readAGYItem(t, path, agyOAuthTokenItemKey); got != beforeTopic {
+				t.Fatal("invalid auth status changed OAuth token")
+			}
+			if got := readAGYItem(t, path, agyAuthStatusItemKey); got != beforeStatus {
+				t.Fatal("invalid auth status changed auth status")
+			}
+		})
 	}
 }
 

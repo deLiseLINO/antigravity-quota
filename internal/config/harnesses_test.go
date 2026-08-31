@@ -154,11 +154,17 @@ func TestApplyAccountToTargetsReturnsPartialResultsInOrder(t *testing.T) {
 	if results[0].Err != nil {
 		t.Fatalf("AGY apply failed: %v", results[0].Err)
 	}
+	if results[0].Warning != "Restart Antigravity to load the selected account." {
+		t.Fatalf("AGY apply warning = %q, want restart guidance", results[0].Warning)
+	}
 	if results[0].Path != agyPath {
 		t.Fatalf("AGY result path = %q, want %q", results[0].Path, agyPath)
 	}
 	if results[1].Err == nil {
 		t.Fatal("expected corrupt OMP apply to fail")
+	}
+	if results[1].Warning != "" {
+		t.Fatalf("failed OMP apply warning = %q, want empty", results[1].Warning)
 	}
 	if results[1].Path != ompPath {
 		t.Fatalf("OMP result path = %q, want %q", results[1].Path, ompPath)

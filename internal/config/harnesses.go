@@ -112,12 +112,14 @@ func harnessTargetIndex(target HarnessTarget) (int, bool) {
 	return -1, false
 }
 
-// HarnessApplyResult contains one target's apply path and error. A result with
-// an error does not prevent later targets from being attempted.
+// HarnessApplyResult contains one target's apply path, error, and any
+// successful-apply warning. A result with an error does not prevent later
+// targets from being attempted.
 type HarnessApplyResult struct {
-	Target HarnessTarget
-	Path   string
-	Err    error
+	Target  HarnessTarget
+	Path    string
+	Err     error
+	Warning string
 }
 
 // ApplyAccountToTargets applies one canonical account to each requested target
@@ -142,6 +144,9 @@ func ApplyAccountToTargets(account *TokenFile, targets []HarnessTarget) []Harnes
 				err = ApplyAccountToAGYAt(path, accountSnapshot)
 			}
 			result.Err = err
+			if err == nil {
+				result.Warning = "Restart Antigravity to load the selected account."
+			}
 		case HarnessTargetOMP:
 			result.Path = OMPAgentDBPath()
 			path, err := ApplyAccountToOMP(accountSnapshot)

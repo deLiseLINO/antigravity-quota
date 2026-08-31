@@ -245,6 +245,7 @@ func harnessApplySummary(results []config.HarnessApplyResult) (string, error) {
 
 	successes := make([]string, 0, len(results))
 	failures := make([]string, 0, len(results))
+	warnings := make([]string, 0, len(results))
 	var errs []error
 	for _, result := range results {
 		label := config.HarnessTargetLabel(result.Target)
@@ -254,14 +255,20 @@ func harnessApplySummary(results []config.HarnessApplyResult) (string, error) {
 			continue
 		}
 		successes = append(successes, label)
+		if strings.TrimSpace(result.Warning) != "" {
+			warnings = append(warnings, HarnessTargetWarningStyle.Render("! "+strings.TrimSpace(result.Warning)))
+		}
 	}
 
-	parts := make([]string, 0, 2)
+	parts := make([]string, 0, 3)
 	if len(successes) > 0 {
 		parts = append(parts, "Applied to "+strings.Join(successes, ", ")+".")
 	}
 	if len(failures) > 0 {
 		parts = append(parts, "Failed: "+strings.Join(failures, "; "))
+	}
+	if len(warnings) > 0 {
+		parts = append(parts, strings.Join(warnings, "\n"))
 	}
 	return strings.Join(parts, " "), errors.Join(errs...)
 }

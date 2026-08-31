@@ -163,6 +163,23 @@ func TestApplyAccountToTargetsCommandReportsErrorsAndPersistsPreference(t *testi
 	}
 }
 
+func TestHarnessApplySummaryRendersAGYRestartWarningWithoutError(t *testing.T) {
+	const warning = "Restart Antigravity to load the selected account."
+	summary, err := harnessApplySummary([]config.HarnessApplyResult{
+		{Target: config.HarnessTargetAGY, Warning: warning},
+		{Target: config.HarnessTargetOMP},
+	})
+	if err != nil {
+		t.Fatalf("harnessApplySummary() error = %v", err)
+	}
+	if !strings.Contains(ansi.Strip(summary), "! "+warning) {
+		t.Fatalf("summary omitted restart warning: %q", ansi.Strip(summary))
+	}
+	if !strings.Contains(summary, HarnessTargetWarningStyle.Render("! "+warning)) {
+		t.Fatalf("summary did not use harness warning style: %q", summary)
+	}
+}
+
 func TestHarnessBadgesRenderInTabsCompactRowsAndInfoAtNarrowWidth(t *testing.T) {
 	account := &config.TokenFile{
 		Key:             "acc-1",
