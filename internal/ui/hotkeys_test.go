@@ -2,6 +2,7 @@ package ui
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -177,17 +178,25 @@ func TestMouseClickOnAddAccountLoginURLTriggersOpen(t *testing.T) {
 	}
 }
 
-func TestOKeyIsIgnoredWithoutApplyFlow(t *testing.T) {
-	m := testModelForHotkeys(1)
+func TestOKeyOpensHarnessTargetSelector(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("AG_STATE_DB", filepath.Join(home, "missing-agy.vscdb"))
+	t.Setenv("AGQ_OMP_DB_PATH", filepath.Join(home, "missing-omp.db"))
+	t.Setenv("PATH", filepath.Join(home, "bin"))
 
+	m := testModelForHotkeys(1)
 	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}})
 	got := updated.(Model)
 
 	if cmd != nil {
-		t.Fatalf("expected no command from unsupported o key")
+		t.Fatalf("expected no command while opening selector")
+	}
+	if !got.HarnessTargetSelectVisible {
+		t.Fatal("expected o key to open harness target selector")
 	}
 	if got.ActionMenuVisible || got.HelpVisible || got.SettingsVisible || got.DeleteConfirm || got.ShowInfo {
-		t.Fatalf("expected o key to open nothing")
+		t.Fatalf("expected o key to open only the harness selector")
 	}
 	if got.Err != nil {
 		t.Fatalf("expected o key to produce no error, got %v", got.Err)
@@ -197,7 +206,7 @@ func TestOKeyIsIgnoredWithoutApplyFlow(t *testing.T) {
 func TestActionMenuRefreshAllTriggersBulkRefresh(t *testing.T) {
 	m := testModelForHotkeys(3)
 	m.ActionMenuVisible = true
-	m.ActionMenuCursor = 3 // Refresh all in Global actions
+	m.ActionMenuCursor = 4 // Refresh all in Global actions
 	m.Notice = "old notice"
 	m.UsageData["managed:1"] = testQuota(0.5)
 	m.ErrorsMap["managed:1"] = nil

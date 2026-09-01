@@ -36,6 +36,10 @@ func (m Model) confirmActionMenu() (tea.Model, tea.Cmd) {
 		return m.toggleViewMode()
 	case actionMenuDelete:
 		return m.beginDeleteFlow()
+	case actionMenuApplyHarness:
+		return m.beginApplyToHarnesses()
+	case actionMenuRestoreOMP:
+		return m.beginRestoreFlow()
 	case actionMenuUpdate:
 		if !m.openUpdatePrompt() {
 			return m, nil

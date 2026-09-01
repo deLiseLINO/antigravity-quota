@@ -14,51 +14,57 @@ import (
 )
 
 type Model struct {
-	defaultProgress         progress.Model
-	shortProgress           progress.Model
-	Data                    api.AllModelsData
-	Summary                 api.QuotaSummaryData
-	Loading                 bool
-	Mode                    ViewMode
-	DeleteConfirm           bool
-	HelpVisible             bool
-	ActionMenuVisible       bool
-	ActionMenuCursor        int
-	SettingsVisible         bool
-	Settings                config.Settings
-	settingsCursor          int
-	settingsDraft           int
-	settingsDraftActive     bool
-	AddAccountLoginVisible  bool
-	AddAccountLoginURL      string
-	AddAccountBrowserFailed bool
-	AddAccountLoginStatus   string
-	ShowInfo                bool
-	Notice                  string
-	noticeSeq               int
-	Err                     error
-	Width                   int
-	Height                  int
-	CompactMode             bool
-	UsageData               map[string]api.AccountQuota
-	LoadingMap              map[string]bool
-	ErrorsMap               map[string]error
-	ExhaustedSticky         map[string]bool
-	lastRefresh             map[string]time.Time
-	refreshScheduled        map[string]bool
-	silentRefresh           map[string]bool
-	Accounts                []*config.TokenFile
-	ActiveAccountIx         int
-	compactBarAnimations    map[string]compactBarAnimation
-	tabWindowAnimations     map[string]tabWindowAnimation
-	animationTicking        bool
-	UpdatePromptVisible     bool
-	UpdatePromptVersion     string
-	UpdatePromptMethod      update.Method
-	UpdatePromptCursor      int
-	UpdateAvailableHint     string
-	pendingUpdateMethod     update.Method
-	hasPendingUpdateMethod  bool
+	defaultProgress            progress.Model
+	shortProgress              progress.Model
+	Data                       api.AllModelsData
+	Summary                    api.QuotaSummaryData
+	Loading                    bool
+	Mode                       ViewMode
+	DeleteConfirm              bool
+	RestoreConfirm             bool
+	HarnessTargetSelectVisible bool
+	HarnessApplyConfirm        bool
+	HarnessTargetCursor        int
+	HarnessTargetSelection     map[config.HarnessTarget]bool
+	HelpVisible                bool
+	ActionMenuVisible          bool
+	ActionMenuCursor           int
+	SettingsVisible            bool
+	Settings                   config.Settings
+	settingsCursor             int
+	settingsDraft              int
+	settingsDraftActive        bool
+	AddAccountLoginVisible     bool
+	AddAccountLoginURL         string
+	AddAccountBrowserFailed    bool
+	AddAccountLoginStatus      string
+	ShowInfo                   bool
+	Notice                     string
+	noticeSeq                  int
+	Err                        error
+	Width                      int
+	Height                     int
+	CompactMode                bool
+	UsageData                  map[string]api.AccountQuota
+	LoadingMap                 map[string]bool
+	ErrorsMap                  map[string]error
+	ExhaustedSticky            map[string]bool
+	lastRefresh                map[string]time.Time
+	refreshScheduled           map[string]bool
+	silentRefresh              map[string]bool
+	Accounts                   []*config.TokenFile
+	ActiveAccountIx            int
+	LastApplyTargets           []config.HarnessTarget
+	compactBarAnimations       map[string]compactBarAnimation
+	tabWindowAnimations        map[string]tabWindowAnimation
+	animationTicking           bool
+	UpdatePromptVisible        bool
+	UpdatePromptVersion        string
+	UpdatePromptMethod         update.Method
+	UpdatePromptCursor         int
+	UpdateAvailableHint        string
+	pendingUpdateMethod        update.Method
+	hasPendingUpdateMethod     bool
 }
 
 type StartupUpdatePrompt struct {
@@ -126,6 +132,7 @@ func InitialModelWithSettingsAndStartupUpdate(
 		Settings:             settings,
 	}
 	m.Accounts = accounts
+	m.LastApplyTargets = config.NormalizeHarnessTargets(uiState.LastApplyTargets)
 	if startupUpdate != nil {
 		version := strings.TrimSpace(startupUpdate.Version)
 		if version != "" && update.SupportsAutoUpdate(startupUpdate.Method) {
@@ -186,6 +193,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.AddAccountLoginVisible {
 			return m.handleAddAccountLogin(keyStr)
 		}
+		if m.HarnessTargetSelectVisible {
+			return m.handleHarnessTargetSelection(keyStr)
+		}
+		if m.HarnessApplyConfirm {
+			return m.handleHarnessApplyConfirm(keyStr)
+		}
+		if m.RestoreConfirm {
+			return m.handleRestoreConfirm(keyStr)
+		}
 		if m.ActionMenuVisible {
 			return m.handleActionMenu(keyStr)
 		}
@@ -207,6 +223,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "s":
 			m.openSettingsOverlay()
 			return m, nil
+
+		case "o":
+			return m.beginApplyToHarnesses()
+
+		case "p":
+			return m.beginRestoreFlow()
 
 		case "enter":
 			if m.Err != nil {
@@ -354,6 +376,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, scheduleNoticeClearCmd(m.noticeSeq))
 		}
 		return m, tea.Batch(cmds...)
+	case HarnessApplyFinishedMsg:
+		return m.handleHarnessApplyFinished(msg)
+
+	case RestoreOMPFinishedMsg:
+		return m.handleRestoreOMPFinished(msg)
 
 	case DataMsg:
 		prevSnapshot := cloneToken(m.findAccountByKey(msg.AccountKey))

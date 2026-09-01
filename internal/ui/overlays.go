@@ -29,6 +29,16 @@ func (m Model) currentOverlayModal() string {
 	if m.AddAccountLoginVisible {
 		return m.renderAddAccountLoginModal()
 	}
+	if m.HarnessTargetSelectVisible {
+		return m.renderHarnessTargetModal()
+	}
+	if m.HarnessApplyConfirm {
+		return m.renderHarnessApplyConfirmModal()
+	}
+
+	if m.RestoreConfirm {
+		return m.renderRestoreConfirmModal()
+	}
 
 	if m.ActionMenuVisible {
 		return m.renderActionMenuModal()
@@ -125,6 +135,7 @@ func (m Model) renderInfoModal() string {
 		InfoTitleStyle.Render("Additional info"),
 		fmt.Sprintf("%s %s", InfoKeyStyle.Render("email:"), InfoValueStyle.Render(email)),
 		fmt.Sprintf("%s %s", InfoKeyStyle.Render("token_file:"), InfoValueStyle.Render(tokenFile)),
+		fmt.Sprintf("%s %s", InfoKeyStyle.Render("active_harnesses:"), renderActiveHarnessSummary(account)),
 		fmt.Sprintf("%s %s", InfoKeyStyle.Render("models:"), InfoValueStyle.Render(models)),
 		fmt.Sprintf("%s %s", InfoKeyStyle.Render("quota_groups:"), InfoValueStyle.Render(groups)),
 	}
@@ -149,11 +160,13 @@ func (m Model) renderHelpModal() string {
 		renderHelpLine("n", "Add account"),
 		renderHelpLine("x", "Delete account"),
 		renderHelpLine("i", "Account info"),
+		renderHelpLine("o", "Apply account to harnesses"),
 		"",
 		HelpSectionStyle.Render("Other"),
 		renderHelpLine(primaryMove, "Move between accounts"),
 		renderHelpLine("v / c", "Toggle view mode"),
 		renderHelpLine("tab / m", "Toggle Groups / All"),
+		renderHelpLine("p", "Restore all accounts to OMP pool"),
 		renderHelpLine("u", "Check for updates"),
 		renderHelpLine("s", "Settings"),
 		renderHelpLine("?", "Open or close this help"),

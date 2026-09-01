@@ -98,6 +98,13 @@ func (m Model) handleActionMenu(keyStr string) (tea.Model, tea.Cmd) {
 		return m.confirmActionMenu()
 	}
 
+	for index, item := range items {
+		if keyStr == item.Shortcut {
+			m.ActionMenuCursor = index
+			return m.confirmActionMenu()
+		}
+	}
+
 	if len(keyStr) == 1 && keyStr[0] >= '1' && keyStr[0] <= '9' {
 		index := int(keyStr[0] - '1')
 		if index >= 0 && index < len(items) {

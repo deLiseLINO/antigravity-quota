@@ -8,10 +8,11 @@ import (
 )
 
 type UIState struct {
-	CompactMode          bool     `json:"compact_mode"`
-	ExhaustedAccountKeys []string `json:"exhausted_account_keys"`
-	AccountOrderKeys     []string `json:"account_order_keys"`
-	ActiveAccountKey     string   `json:"active_account_key"`
+	CompactMode          bool            `json:"compact_mode"`
+	ExhaustedAccountKeys []string        `json:"exhausted_account_keys"`
+	AccountOrderKeys     []string        `json:"account_order_keys"`
+	ActiveAccountKey     string          `json:"active_account_key"`
+	LastApplyTargets     []HarnessTarget `json:"last_apply_targets"`
 }
 
 func LoadUIState() (UIState, error) {
@@ -65,6 +66,17 @@ func LoadUIState() (UIState, error) {
 	if activeKey, ok := root["active_account_key"].(string); ok {
 		state.ActiveAccountKey = strings.TrimSpace(activeKey)
 	}
+	if targetsAny, ok := root["last_apply_targets"].([]any); ok {
+		targets := make([]HarnessTarget, 0, len(targetsAny))
+		for _, raw := range targetsAny {
+			target, ok := raw.(string)
+			if !ok {
+				continue
+			}
+			targets = append(targets, HarnessTarget(strings.TrimSpace(target)))
+		}
+		state.LastApplyTargets = NormalizeHarnessTargets(targets)
+	}
 
 	return state, nil
 }
@@ -80,6 +92,7 @@ func SaveUIState(state UIState) error {
 		"exhausted_account_keys": state.ExhaustedAccountKeys,
 		"account_order_keys":     state.AccountOrderKeys,
 		"active_account_key":     strings.TrimSpace(state.ActiveAccountKey),
+		"last_apply_targets":     NormalizeHarnessTargets(state.LastApplyTargets),
 	}
 	if err := writeJSONMap(path, root); err != nil {
 		return fmt.Errorf("failed to write %s: %w", path, err)

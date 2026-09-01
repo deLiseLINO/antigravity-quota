@@ -76,16 +76,28 @@ func (m Model) renderCompactAccountRow(index int, acc *config.TokenFile, account
 		prefix = "> "
 	}
 
-	name := acc.Email
-	if name == "" {
-		name = "Unknown"
+	badges := harnessBadgeText(acc)
+	badgeWidth := ansi.StringWidth(badges)
+	nameWidth := accountWidth
+	if badgeWidth > 0 {
+		nameWidth = accountWidth - badgeWidth - 1
+		if nameWidth < 4 {
+			nameWidth = 4
+		}
 	}
-	name = truncateLabel(name, accountWidth-1)
-	alignedName := fmt.Sprintf("%-*s", accountWidth, name)
-	leftWidth := ansi.StringWidth(prefix) + accountWidth + 1
+	name := truncateLabel(accountName(acc), nameWidth-1)
+	alignedName := fmt.Sprintf("%-*s", nameWidth, name)
+	leftWidth := ansi.StringWidth(prefix) + nameWidth + 1
+	if badgeWidth > 0 {
+		leftWidth += badgeWidth + 1
+	}
 	barWidth, percentWidth, resetWidth := m.compactRowLayout(leftWidth)
 
 	s.WriteString(prefix)
+	if badgeWidth > 0 {
+		s.WriteString(renderHarnessBadgeText(acc, isActive))
+		s.WriteString(" ")
+	}
 	if isActive {
 		s.WriteString(TabActiveStyle.Render(alignedName))
 	} else {
