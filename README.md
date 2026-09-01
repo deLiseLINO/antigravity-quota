@@ -49,7 +49,7 @@ On first launch press `n` to add an account — browser will open for Google OAu
 - `i` — show account details
 - `n` — add account (OAuth)
 - `x` — delete active account
-- `o` — choose harness targets and apply the active account (available targets are selected initially)
+- `o` — choose harness targets and apply the active account
 - `p` — confirm and restore all canonical accounts to the OMP pool
 - `v` / `c` — switch view mode (also available via actions menu)
 - `tab` / `m` — toggle Groups / All models in tabs view
@@ -59,15 +59,4 @@ On first launch press `n` to add an account — browser will open for Google OAu
 - `Esc` — close modal/info/error/notice (or quit if nothing is open)
 - `q` / `Ctrl+C` — quit
 
-The harness selector keeps unavailable targets visible and dimmed so a saved
-preference can be confirmed later when that harness is installed. Native AGY
-apply currently requires Linux Secret Service; other platforms report an
-unsupported-target error rather than writing an unverified credential format.
-Before applying to AGY, close Antigravity so its language server cannot
-overwrite the native keyring while AGQ is writing. AGY updates the native
-Secret Service credential (`service=gemini`, `username=antigravity`) and the
-state.vscdb snapshot as a coordinated update; reported database failures roll
-back the transaction and restore the prior keyring item. AGQ never reports a
-SQLite-only AGY success. After a successful apply, reopen Antigravity to load
-the selected account. Applying to OMP replaces other `google-antigravity`
-rows until the pool is restored with `p`.
+Native AGY apply requires Linux Secret Service. Close Antigravity before applying, then reopen it after a successful apply. Applying to OMP replaces other `google-antigravity` rows until you restore the pool with `p`.
